@@ -214,7 +214,7 @@
         <div class="nerd-pool" [class.nerd-pool--down]="!pool?.connected && !poolsPaused">
           <div class="nerd-pool__head">
             <a [href]="pool?.activeProtocol === 2 ? null : getQuickLink(pool?.host, pool?.user)" target="_blank" class="nerd-pool__iconlink">
-              <img [src]="poolIconUrl(pool?.host)" class="nerd-pool__icon" alt="pool" (error)="onPoolIconError($event, pool?.host)" />
+              <img [src]="poolIcon(pool)" class="nerd-pool__icon" alt="pool" (error)="onPoolIconError($event, pool?.host)" />
             </a>
             <div class="nerd-pool__id">
               <a class="nerd-pool__host" [href]="pool?.activeProtocol === 2 ? null : getQuickLink(pool?.host, pool?.user)" target="_blank">{{ pool?.host }}<span class="nerd-pool__port">:{{ pool?.port }}</span></a>

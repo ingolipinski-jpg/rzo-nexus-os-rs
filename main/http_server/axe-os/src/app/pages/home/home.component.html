@@ -387,7 +387,7 @@
                       <div class="pool-tile-details__header-left">
                         <a [href]="pool?.activeProtocol === 2 ? null : getQuickLink(pool?.host, pool?.user)" target="_blank">
                           <img
-                            [src]="poolIconUrl(pool?.host)"
+                            [src]="poolIcon(pool)"
                             class="pool-header__icon"
                             alt="Pool icon"
                             (error)="onPoolIconError($event, pool?.host)"
