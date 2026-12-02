@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use super::gbt::{Block, Template, Work};
+use super::gbt::{self, Block, Template, Work};
 use super::gbt_parse::{self, Parser};
 use crate::log::log;
 use crate::util::ajson;
@@ -158,6 +158,52 @@ pub fn template(rpc: &mut impl Rpc) -> Result<Template, Fail> {
     p.finish().map_err(Fail::Answer)
 }
 
+/// The next block as `getmininginfo` tells it (Bitcoin Core 29 and newer):
+/// height, bits and the chain's halving interval.
+pub fn next_block(rpc: &mut impl Rpc) -> Result<(u32, u32, u32), Fail> {
+    let r = call(rpc, "getmininginfo", "[]")?;
+    let next = r.get("next");
+    let height = next.get("height").as_uint(u32::MAX as u64);
+    let bits = next
+        .get("bits")
+        .as_cstr()
+        .and_then(|b| u32::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok());
+    let halving = match r.get("chain").as_cstr() {
+        Some(b"regtest") => 150,
+        _ => 210_000,
+    };
+    match (height, bits) {
+        (Some(h), Some(b)) => Ok((h as u32, b, halving)),
+        _ => Err(Fail::Answer(gbt_parse::Error::Field("next"))),
+    }
+}
+
+/// A template without transactions on the new `tip`, from the one before
+/// and `next_block()`: mined while the full template is read (seconds for
+/// a mainnet one), as pools do.
+pub fn empty_template(
+    before: &Template,
+    tip: [u8; 32],
+    (height, bits, halving): (u32, u32, u32),
+    secs_since: u32,
+) -> Template {
+    let halvings = height / halving;
+    Template {
+        version: before.version,
+        prev_hash: tip,
+        bits,
+        curtime: before.curtime.saturating_add(secs_since),
+        height,
+        coinbase_value: if halvings >= 64 {
+            0
+        } else {
+            5_000_000_000 >> halvings
+        },
+        witness_commitment: None,
+        transactions: Vec::new(),
+    }
+}
+
 /// `submitblock`: None if the node took the block, else its reason.
 pub fn submit_block(rpc: &mut impl Rpc, block: &Block) -> Result<Option<String>, Fail> {
     let mut body = vec![Part::Raw(
@@ -231,6 +277,48 @@ pub fn run(
             Err(e) => return Some(e),
         };
         let now = hooks.now_ms();
+        // a new block: at once an empty job on it, then the full template
+        let before = {
+            let s = lock();
+            match s.works.back() {
+                Some((_, w)) if s.tip != Some(tip) => Some((
+                    w.template.version,
+                    w.template.curtime,
+                    s.fetched_ms.unwrap_or(now),
+                )),
+                _ => None,
+            }
+        };
+        if let Some((version, curtime, fetched)) = before {
+            match next_block(rpc) {
+                Ok(next) => {
+                    let before = Template {
+                        version,
+                        curtime,
+                        ..Template::default()
+                    };
+                    let secs = (now.saturating_sub(fetched) / 1000) as u32;
+                    let t = empty_template(&before, tip, next, secs);
+                    lock().works.clear();
+                    match publish(t, session, hooks, now) {
+                        Ok((work, id)) => log!(
+                            Info,
+                            tag,
+                            "GBT: empty job {id} for height {} until the template is read",
+                            work.template.height
+                        ),
+                        Err(e) => log!(Error, tag, "GBT: no coinbase for the empty job: {e:?}"),
+                    }
+                    // the full template right after
+                    lock().fetched_ms = None;
+                }
+                Err(e) => log!(
+                    Warn,
+                    tag,
+                    "GBT: no empty job on the new block (getmininginfo: {e:?}; Bitcoin Core 29+, allowed for the RPC user)"
+                ),
+            }
+        }
         let due = {
             let s = lock();
             s.tip != Some(tip)
@@ -251,44 +339,31 @@ pub fn run(
                     s.works.pop_front();
                 }
             }
+            let started = hooks.now_ms();
             let t = match template(rpc) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
             };
-            let (payout, en1) = {
-                let s = lock();
-                (s.payout.clone(), s.extranonce1.clone())
-            };
-            let work = match Work::new(t, &payout, TAG, &en1, EXTRANONCE2_LEN) {
-                Ok(w) => Arc::new(w),
-                Err(e) => {
-                    log!(Error, tag, "GBT: no coinbase for the template: {e:?}");
-                    return Some(Fail::Answer(gbt_parse::Error::Field("coinbase")));
+            let fetched = now;
+            let (work, id, clean) = {
+                let new_block = lock().tip != Some(t.prev_hash);
+                match publish(t, session, hooks, fetched) {
+                    Ok((w, id)) => (w, id, new_block),
+                    Err(e) => {
+                        log!(Error, tag, "GBT: no coinbase for the template: {e:?}");
+                        return Some(Fail::Answer(gbt_parse::Error::Field("coinbase")));
+                    }
                 }
-            };
-            let (id, clean) = {
-                let mut s = lock();
-                let prev = work.template.prev_hash;
-                let clean = s.tip != Some(prev);
-                let id = s.next_id;
-                s.next_id = s.next_id.wrapping_add(1).max(1);
-                s.works.push_back((id, work.clone()));
-                while s.works.len() > WORKS_KEPT {
-                    s.works.pop_front();
-                }
-                s.tip = Some(prev);
-                s.fetched_ms = Some(now);
-                (id, clean)
             };
             log!(
                 Info,
                 tag,
-                "GBT: template for height {} with {} transactions, job {id}{}",
+                "GBT: template for height {} with {} transactions in {} ms, job {id}{}",
                 work.template.height,
                 work.template.transactions.len(),
+                hooks.now_ms().saturating_sub(started),
                 if clean { " (new block)" } else { "" }
             );
-            hooks.job(&work, id, clean, pool_difficulty(work.template.bits));
         }
         // in steps, so a stop or pause is not kept waiting
         let mut slept = 0;
@@ -300,6 +375,37 @@ pub fn run(
             slept += 100;
         }
     }
+}
+
+/// Makes `t` the newest work and hands it to the job pipeline (clean when
+/// it is on another block than the work before).
+fn publish(
+    t: Template,
+    session: &Mutex<Session>,
+    hooks: &mut impl Hooks,
+    now: u64,
+) -> Result<(Arc<Work>, u32), gbt::Error> {
+    let (payout, en1) = {
+        let s = session.lock().unwrap_or_else(|e| e.into_inner());
+        (s.payout.clone(), s.extranonce1.clone())
+    };
+    let work = Arc::new(Work::new(t, &payout, TAG, &en1, EXTRANONCE2_LEN)?);
+    let (id, clean) = {
+        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = work.template.prev_hash;
+        let clean = s.tip != Some(prev);
+        let id = s.next_id;
+        s.next_id = s.next_id.wrapping_add(1).max(1);
+        s.works.push_back((id, work.clone()));
+        while s.works.len() > WORKS_KEPT {
+            s.works.pop_front();
+        }
+        s.tip = Some(prev);
+        s.fetched_ms = Some(now);
+        (id, clean)
+    };
+    hooks.job(&work, id, clean, pool_difficulty(work.template.bits));
+    Ok((work, id))
 }
 
 /// What became of a share.
@@ -548,6 +654,8 @@ mod tests {
         submitted: Vec<Vec<u8>>,
         templates_sent: u32,
         fail: Option<Fail>,
+        /// answers `getmininginfo` (Bitcoin Core 29+)
+        mining_info: bool,
     }
 
     fn template_json(tip: u8) -> String {
@@ -583,6 +691,12 @@ mod tests {
                 let hex = body.split("[\"").nth(1).unwrap().split('"').next().unwrap();
                 self.submitted.push(hex.as_bytes().to_vec());
                 r#"{"result":null,"error":null,"id":1}"#.to_string()
+            } else if body.contains("getmininginfo") && self.mining_info {
+                format!(
+                    r#"{{"result":{{"blocks":{},"chain":"regtest","next":{{"height":{},"bits":"207fffff"}}}},"error":null,"id":1}}"#,
+                    self.tip,
+                    self.tip as u32 + 1
+                )
             } else {
                 r#"{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":1}"#
                     .to_string()
@@ -602,6 +716,8 @@ mod tests {
         /// a new block after this many polls
         new_block_at: Option<u32>,
         jobs: Vec<(u32, bool, u32, u32)>,
+        /// coinbase value and transactions per job
+        contents: Vec<(u64, usize)>,
     }
 
     impl Hooks for Fake<'_> {
@@ -623,6 +739,10 @@ mod tests {
         fn job(&mut self, work: &Work, job_id: u32, clean: bool, pool_difficulty: u32) {
             self.jobs
                 .push((job_id, clean, work.template.height, pool_difficulty));
+            self.contents.push((
+                work.template.coinbase_value,
+                work.template.transactions.len(),
+            ));
         }
     }
 
@@ -648,6 +768,7 @@ mod tests {
             submitted: vec![],
             templates_sent: 0,
             fail: None,
+            mining_info: false,
         });
         let mut f = Fake {
             node: &node,
@@ -655,6 +776,7 @@ mod tests {
             polls: 40,
             new_block_at: Some(35),
             jobs: vec![],
+            contents: vec![],
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
@@ -668,12 +790,69 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_job_first_on_a_new_block() {
+        let node = Mutex::new(Node {
+            tip: 7,
+            submitted: vec![],
+            templates_sent: 0,
+            fail: None,
+            mining_info: true,
+        });
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls: 10,
+            new_block_at: Some(5),
+            jobs: vec![],
+            contents: vec![],
+        };
+        let s = session();
+        assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
+        // the first template; on the new block the empty job (clean), then
+        // the full template on the same block (not clean)
+        assert_eq!(f.jobs, [(1, true, 8, 0), (2, true, 9, 0), (3, false, 9, 0)]);
+        assert_eq!(f.contents[1], (5_000_000_000, 0));
+        assert_eq!(node.lock().unwrap().templates_sent, 2);
+        // a share of the empty job still becomes a block
+        let work = s
+            .lock()
+            .unwrap()
+            .works
+            .iter()
+            .find(|(i, _)| *i == 2)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(work.template.prev_hash[0], 8);
+        assert!(work.template.witness_commitment.is_none());
+        let n = (0u32..)
+            .find(|&n| {
+                work.solve(b"00000000", work.template.curtime, n, 0x2000_0000)
+                    .unwrap()
+                    .1
+                    .is_some()
+            })
+            .unwrap();
+        let r = submit(
+            &mut Shared(&node),
+            &s,
+            b"2",
+            b"00000000",
+            work.template.curtime,
+            n,
+            0x2000_0000,
+        );
+        assert!(matches!(r, Ok(Submitted::Accepted(_))), "{r:?}");
+    }
+
+    #[test]
     fn a_share_becomes_a_block_and_old_jobs_are_known() {
         let node = Mutex::new(Node {
             tip: 7,
             submitted: vec![],
             templates_sent: 0,
             fail: None,
+            mining_info: false,
         });
         let s = session();
         let mut f = Fake {
@@ -682,6 +861,7 @@ mod tests {
             polls: 1,
             new_block_at: None,
             jobs: vec![],
+            contents: vec![],
         };
         run(&mut Shared(&node), &mut f, &s, c"t");
         // find a nonce for job 1 as the chips would (regtest target)
@@ -725,6 +905,7 @@ mod tests {
             submitted: vec![],
             templates_sent: 0,
             fail: Some(Fail::Http(401)),
+            mining_info: false,
         });
         let mut f = Fake {
             node: &node,
@@ -732,6 +913,7 @@ mod tests {
             polls: 10,
             new_block_at: None,
             jobs: vec![],
+            contents: vec![],
         };
         assert_eq!(
             run(&mut Shared(&node), &mut f, &session(), c"t"),

@@ -316,10 +316,56 @@ impl Parser {
 
     /// Reads the next piece of the answer.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<(), Error> {
-        for &c in chunk {
-            self.byte(c)?;
+        let mut i = 0;
+        while i < chunk.len() {
+            // inside a string: up to the next quote or escape at once (the
+            // transaction hex is nearly all of the answer)
+            if self.state == (State::Str { escape: false }) {
+                let rest = &chunk[i..];
+                let n = rest
+                    .iter()
+                    .position(|&c| c == b'"' || c == b'\\')
+                    .unwrap_or(rest.len());
+                if n > 0 {
+                    self.str_run(&rest[..n])?;
+                    i += n;
+                    continue;
+                }
+            }
+            self.byte(chunk[i])?;
+            i += 1;
         }
         Ok(())
+    }
+
+    /// Characters of a string value without quote or escape.
+    fn str_run(&mut self, mut run: &[u8]) -> Result<(), Error> {
+        match self.field {
+            Field::Data => {
+                let bad = Error::Field("data");
+                if let Some(hi) = self.nibble.take() {
+                    self.tx
+                        .data
+                        .push(hi << 4 | hex_digit(run[0]).ok_or(bad.clone())?);
+                    run = &run[1..];
+                }
+                self.tx.data.reserve(run.len() / 2);
+                let mut pairs = run.chunks_exact(2);
+                for p in &mut pairs {
+                    match (hex_digit(p[0]), hex_digit(p[1])) {
+                        (Some(h), Some(l)) => self.tx.data.push(h << 4 | l),
+                        _ => return Err(bad),
+                    }
+                }
+                if let [c] = pairs.remainder() {
+                    self.nibble = Some(hex_digit(*c).ok_or(bad)?);
+                }
+                Ok(())
+            }
+            // a string nobody needs: not kept
+            Field::None => Ok(()),
+            _ => run.iter().try_for_each(|&c| self.push_short(c)),
+        }
     }
 
     fn byte(&mut self, c: u8) -> Result<(), Error> {
