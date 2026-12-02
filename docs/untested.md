@@ -160,7 +160,7 @@ Tested by Claude on the Q1373 (2026-12-02):
 - mainnet (31.0, pruned): templates of 3.8–4.0 MB with 2400–6000
   transactions, 12–14 s each on the device (~9–10 s network with the
   default 5760-byte TCP window, ~2.5 s parsing), free heap at least
-  2.6 MB with two templates; a 3.3 MB block streamed to `submitblock`
+  2.6 MB with two templates (now one: no refresh); a 3.3 MB block streamed to `submitblock`
   (sent from the PC without proof of work: the node decoded it and
   answered `high-hash`).
 

@@ -1,9 +1,10 @@
 //! The "pool" for solo mining against a Bitcoin Core node: JSON-RPC over
 //! HTTP to the node, no Stratum server in between. Every `POLL_MS` the loop
-//! asks for the best block hash (a few bytes); on a new block, or after
-//! `REFRESH_MS` for the newer transactions and fees, it reads a new template
-//! (streamed, `gbt_parse.rs`) and hands it to the job pipeline as an
-//! extended job (`gbt.rs`). A share that meets the network target becomes a
+//! asks for the best block hash (a few bytes); on a new block it hands an
+//! empty job to the job pipeline at once, then reads the template (streamed,
+//! `gbt_parse.rs`) and hands it on as an extended job (`gbt.rs`). One
+//! template per block: no refresh for newer transactions, so only one is
+//! in memory (a mainnet one takes megabytes and seconds to read). A share that meets the network target becomes a
 //! block for `submitblock`.
 //!
 //! Pool settings: the host and port of the node's RPC, the payout address
@@ -20,14 +21,11 @@ use crate::util::ajson;
 
 /// the best block hash is asked this often (ms)
 pub const POLL_MS: u32 = 2000;
-/// a new template at least this often (ms), for newer transactions
-pub const REFRESH_MS: u64 = 60_000;
 /// the coinbase tag after the height
 pub const TAG: &[u8] = b"/nerd-os-rs/";
 /// the extranonce2 the job task rolls (and the CAN slave ID in its top bits)
 pub const EXTRANONCE2_LEN: usize = 4;
-/// the templates kept for late shares: the current one and the one before
-/// (a mainnet template holds 1–2 MB of transactions)
+/// the works of a block: its empty job and its template
 const WORKS_KEPT: usize = 2;
 
 /// Why a request failed.
@@ -372,13 +370,11 @@ pub fn run(
         }
         let due = {
             let s = lock();
-            s.tip != Some(tip)
-                || s.fetched_ms
-                    .map_or(true, |t| now.saturating_sub(t) >= REFRESH_MS)
+            s.tip != Some(tip) || s.fetched_ms.is_none()
         };
         if due {
             // room for the new template first: on a new block the old ones
-            // are stale, else the current one stays for late shares
+            // are stale, else the empty job stays for late shares
             {
                 let mut s = lock();
                 let keep = if s.tip == Some(tip) {
@@ -823,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn a_template_per_block_and_a_refresh_per_minute() {
+    fn a_template_per_block_and_no_refresh() {
         let node = Mutex::new(Node {
             tip: 7,
             submitted: vec![],
@@ -842,13 +838,10 @@ mod tests {
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
-        // the first template, a new block after 5 polls (10 s), the refresh
-        // 60 s after that
-        assert_eq!(f.jobs[0], (1, true, 8, 0));
-        assert_eq!(f.jobs[1], (2, true, 9, 0));
-        assert_eq!(f.jobs[2], (3, false, 9, 0));
-        assert_eq!(f.jobs.len(), 3);
-        assert_eq!(node.lock().unwrap().templates_sent, 3);
+        // the first template, the next on the new block after 5 polls
+        // (10 s), nothing in the 70 s after that
+        assert_eq!(f.jobs, [(1, true, 8, 0), (2, true, 9, 0)]);
+        assert_eq!(node.lock().unwrap().templates_sent, 2);
     }
 
     #[test]
