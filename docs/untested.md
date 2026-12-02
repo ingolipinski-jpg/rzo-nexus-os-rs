@@ -152,12 +152,20 @@ The internal temperature is read as two's complement (`drivers/emc2101.rs`), so 
 
 ## Solo mining against a Bitcoin Core node (getblocktemplate)
 
-Tested by Claude on the Q1373 against a regtest node (2026-12-02): blocks
-with and without transactions (40 segwit transactions, coinbase = subsidy
-plus the exact fees), version rolling, BIP 34 heights with a sign byte, a
-node outage (reconnect every 10 s, the next template right after). Not
-tested:
-- mainnet: a 2–4 MB template through the streaming reader (heap peak,
-  time per template on the ESP32-S3), a real block;
+Tested by Claude on the Q1373 (2026-12-02):
+- regtest (Bitcoin Core 25.1 and 31.0): blocks with and without
+  transactions (coinbase = subsidy plus the exact fees), version rolling,
+  BIP 34 heights, a node outage, the empty job on a new block (31.0) and
+  the fallback without `getmininginfo` (25.1);
+- mainnet (31.0, pruned): templates of 3.8–4.0 MB with 2400–6000
+  transactions, 12–14 s each on the device (~9–10 s network with the
+  default 5760-byte TCP window, ~2.5 s parsing), free heap at least
+  2.6 MB with two templates; a 3.3 MB block streamed to `submitblock`
+  (sent from the PC without proof of work: the node decoded it and
+  answered `high-hash`).
+
+Not tested:
+- a real mainnet block;
+- the empty job on mainnet (the RPC user needs `getmininginfo`);
 - testnet/signet;
-- as the fallback pool and in dual mode with a GBT pool as the secondary.
+- GBT as the fallback pool and as the secondary in dual mode.
