@@ -78,6 +78,7 @@ import { maxAsicTemp,
   isBarMax,
   BAR_LIMITS,
   poolDiff,
+  protoLabel,
   abbrevMiddle,
   getAsicFrequencyBoundsFromAsic,
   FreqBounds,
@@ -448,6 +449,7 @@ export class HomeComponent implements AfterViewChecked, OnInit, OnDestroy {
 	public asicCoreVoltageMax(info: any): number { return this.asicVoltMax(info); }
 
   public poolDiff = poolDiff;
+  public protoLabel = protoLabel;
   public abbrevMiddle = abbrevMiddle;
   // --- GraphGuard
   // Step-Confirmation: how many consecutive "suspicious" samples in the same direction

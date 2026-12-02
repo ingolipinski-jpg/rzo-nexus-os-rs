@@ -221,7 +221,7 @@
               <span class="nerd-pool__meta">
                 <ng-container *ngIf="isDualPool; else poolRole">{{ 'POOL_INFO.TITLE' | translate }} {{ (idx ?? 0) + 1 }}</ng-container>
                 <ng-template #poolRole>{{ (fallback ? 'POOL_INFO.FALLBACK' : 'POOL_INFO.PRIMARY') | translate }}</ng-template>
-                · {{ pool?.activeProtocol === 1 ? 'SV2' : 'SV1' }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
+                · {{ protoLabel(pool?.activeProtocol) }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
               </span>
             </div>
             <span class="nerd-pool__dot" [class.is-on]="pool?.connected" aria-hidden="true"></span>
@@ -229,7 +229,9 @@
 
           <div class="nerd-pool__stats" [class.nerd-pool__stats--two]="poolStatCount(pool) === 4" *ngIf="pool?.connected; else poolDown">
             <div class="nerd-pool__stat">
-              <span class="nerd-pool__stat-value">{{ poolDiff(pool) | number:'1.0-0' }}</span>
+              <span class="nerd-pool__stat-value" *ngIf="pool?.activeProtocol !== 2">{{ poolDiff(pool) | number:'1.0-0' }}</span>
+              <!-- solo mining (GBT): shares count at the network difficulty -->
+              <span class="nerd-pool__stat-value" *ngIf="pool?.activeProtocol === 2"><ng-container *ngIf="splitHumanReadable(pool?.networkDifficulty | humanReadable) as nd">{{ nd.value }}<span class="u" *ngIf="nd.unit">{{ nd.unit }}</span></ng-container></span>
               <span class="nerd-pool__stat-label">{{ 'POOL_INFO.DIFF' | translate }}</span>
             </div>
             <div class="nerd-pool__stat">

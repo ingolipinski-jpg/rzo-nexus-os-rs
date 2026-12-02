@@ -351,7 +351,7 @@
                           </div>
 
                           <div class="pool-tile-metricbar__rejected">
-                            <span class="pool-tile-info__value">{{ (poolDiff(pool)) | number: '1.0-0' }}</span>
+                            <span class="pool-tile-info__value">{{ pool?.activeProtocol === 2 ? (pool?.networkDifficulty | humanReadable) : (poolDiff(pool) | number: '1.0-0') }}</span>
                             <span class="pool-tile-info__label">&nbsp;{{ 'POOL_INFO.DIFF' | translate }}</span>
                           </div>
                         </div>
@@ -397,9 +397,9 @@
                               : ('POOL_INFO.PRIMARY' | translate)
                           }}
                           )
-                          {{ pool?.activeProtocol === 1 ? 'SV2' : 'SV1' }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
+                          {{ protoLabel(pool?.activeProtocol) }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
                         </span>
-                        <span *ngIf="isDualPool" class="text-hint">{{ 'POOL_INFO.TITLE' | translate }} {{ (idx ?? 0) + 1 }} {{ pool?.activeProtocol === 1 ? 'SV2' : 'SV1' }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon></span>
+                        <span *ngIf="isDualPool" class="text-hint">{{ 'POOL_INFO.TITLE' | translate }} {{ (idx ?? 0) + 1 }} {{ protoLabel(pool?.activeProtocol) }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon></span>
                       </div>
 
                       <!-- Dual pool: show the pool allocation % in the title (right-aligned) -->

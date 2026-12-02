@@ -317,6 +317,15 @@ export function poolDiff(pool: unknown): number {
   return Number.isFinite(v) ? Number(v) : 0;
 }
 
+/** The pool protocol for the pool tiles (`activeProtocol`). */
+export function protoLabel(protocol: number | null | undefined): string {
+  switch (protocol) {
+    case 1: return 'SV2';
+    case 2: return 'GBT';
+    default: return 'SV1';
+  }
+}
+
 /**
  * Abbreviate long identifiers like pool users / wallet strings.
  * Example: "bc1p...30ay" (first 4 + "..." + last 4).
