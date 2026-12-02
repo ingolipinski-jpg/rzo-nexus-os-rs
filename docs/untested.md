@@ -164,8 +164,12 @@ Tested by Claude on the Q1373 (2026-12-02):
   (sent from the PC without proof of work: the node decoded it and
   answered `high-hash`).
 
+- a maximally full block on regtest (31.0): 7.66 MB template with 1131
+  transactions of large witnesses, read in 20 s; the miner found the
+  block (3,670,366 bytes, weight 3,990,013, coinbase = subsidy plus the
+  exact fees) and the node accepted it; free heap at least 3.07 MB.
+
 Not tested:
-- a real mainnet block;
-- the empty job on mainnet (the RPC user needs `getmininginfo`);
+- a real mainnet block (the same code path as the full regtest block);
 - testnet/signet;
 - GBT as the fallback pool and as the secondary in dual mode.
