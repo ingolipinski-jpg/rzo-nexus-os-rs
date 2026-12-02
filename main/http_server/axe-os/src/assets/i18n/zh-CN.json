@@ -186,6 +186,8 @@
     "STRATUM_PROTOCOL": "Stratum 协议",
     "STRATUM_V1": "Stratum V1",
     "STRATUM_V2": "Stratum V2",
+    "STRATUM_GBT": "Bitcoin Core（独立挖矿，getblocktemplate）",
+    "STRATUM_GBT_HINT": "直接连接您自己的节点独立挖矿，无需矿池。主机和端口：节点的 RPC（需允许此矿机：rpcbind、rpcallowip）。用户：您的收款地址。密码：rpcuser:rpcpassword。",
     "SV2_AUTHORITY_PUBKEY": "SV2 Authority 公钥",
     "SV2_AUTHORITY_PUBKEY_HINT": "可选的 Base58 编码公钥，用于验证服务器证书。",
     "SV2_CHANNEL_TYPE": "SV2 通道类型",

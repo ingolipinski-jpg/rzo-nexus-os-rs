@@ -188,6 +188,8 @@
     "STRATUM_PROTOCOL": "Stratum-Protokoll",
     "STRATUM_V1": "Stratum V1",
     "STRATUM_V2": "Stratum V2",
+    "STRATUM_GBT": "Bitcoin Core (solo, getblocktemplate)",
+    "STRATUM_GBT_HINT": "Solo-Mining gegen den eigenen Node, ohne Pool dazwischen. Host und Port: der RPC des Nodes (er muss diesen Miner zulassen: rpcbind, rpcallowip). Benutzer: deine Auszahlungsadresse. Passwort: rpcuser:rpcpassword.",
     "SV2_AUTHORITY_PUBKEY": "SV2 Authority Public Key",
     "SV2_AUTHORITY_PUBKEY_HINT": "Optionaler Base58-Schluessel zur Verifizierung des Pool-Zertifikats.",
     "SV2_REQUIRE_AUTH": "Authentifizierung erforderlich",

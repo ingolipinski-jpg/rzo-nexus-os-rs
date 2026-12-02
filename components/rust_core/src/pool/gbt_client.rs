@@ -1,0 +1,638 @@
+//! The "pool" for solo mining against a Bitcoin Core node: JSON-RPC over
+//! HTTP to the node, no Stratum server in between. Every `POLL_MS` the loop
+//! asks for the best block hash (a few bytes); on a new block, or after
+//! `REFRESH_MS` for the newer transactions and fees, it reads a new template
+//! (streamed, `gbt_parse.rs`) and hands it to the job pipeline as an
+//! extended job (`gbt.rs`). A share that meets the network target becomes a
+//! block for `submitblock`.
+//!
+//! Pool settings: the host and port of the node's RPC, the payout address
+//! as the user (a `.worker` suffix is ignored), `rpcuser:rpcpassword` as the
+//! password.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use super::gbt::{Template, Work};
+use super::gbt_parse::{self, Parser};
+use crate::log::log;
+use crate::util::ajson;
+
+/// the best block hash is asked this often (ms)
+pub const POLL_MS: u32 = 2000;
+/// a new template at least this often (ms), for newer transactions
+pub const REFRESH_MS: u64 = 60_000;
+/// the coinbase tag after the height
+pub const TAG: &[u8] = b"/nerd-os-rs/";
+/// the extranonce2 the job task rolls (and the CAN slave ID in its top bits)
+pub const EXTRANONCE2_LEN: usize = 4;
+/// the templates kept for late shares
+const WORKS_KEPT: usize = 4;
+
+/// Why a request failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fail {
+    /// no connection
+    Connect,
+    /// an HTTP status other than 200 (401: wrong RPC credentials)
+    Http(u16),
+    /// the connection broke while reading
+    Read,
+    Answer(gbt_parse::Error),
+}
+
+/// A JSON-RPC POST to the node.
+pub trait Rpc {
+    /// Sends `body`; the answer arrives in pieces in `sink`.
+    fn post(
+        &mut self,
+        body: &[u8],
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
+    ) -> Result<(), Fail>;
+}
+
+/// A small answer (not a template) as a document; its `result` or the RPC
+/// error.
+fn call(rpc: &mut impl Rpc, method: &str, params: &str) -> Result<ajson::Json, Fail> {
+    let body = format!(r#"{{"jsonrpc":"1.0","id":1,"method":"{method}","params":{params}}}"#);
+    let mut answer = Vec::new();
+    rpc.post(body.as_bytes(), &mut |c| {
+        if answer.len() + c.len() > 64 * 1024 {
+            return Err(gbt_parse::Error::Syntax("answer too long"));
+        }
+        answer.extend_from_slice(c);
+        Ok(())
+    })?;
+    let doc = ajson::deserialize(&answer)
+        .map_err(|_| Fail::Answer(gbt_parse::Error::Syntax("not JSON")))?;
+    let error = doc.get("error");
+    if !error.is_null() {
+        let msg = error.get("message").as_cstr().unwrap_or(b"error");
+        return Err(Fail::Answer(gbt_parse::Error::Rpc(
+            String::from_utf8_lossy(msg).into_owned(),
+        )));
+    }
+    Ok(doc.get("result").clone())
+}
+
+/// The hash of the node's best block (internal order).
+pub fn best_block_hash(rpc: &mut impl Rpc) -> Result<[u8; 32], Fail> {
+    let r = call(rpc, "getbestblockhash", "[]")?;
+    r.as_cstr()
+        .and_then(|h| {
+            let mut out = [0u8; 32];
+            let s = core::str::from_utf8(h).ok()?;
+            if s.len() != 64 {
+                return None;
+            }
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+            }
+            out.reverse();
+            Some(out)
+        })
+        .ok_or(Fail::Answer(gbt_parse::Error::Field("bestblockhash")))
+}
+
+/// A new template, read as it arrives.
+pub fn template(rpc: &mut impl Rpc) -> Result<Template, Fail> {
+    let mut p = Parser::new();
+    rpc.post(
+        br#"{"jsonrpc":"1.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}"#,
+        &mut |c| p.feed(c),
+    )?;
+    p.finish().map_err(Fail::Answer)
+}
+
+/// `submitblock`: None if the node took the block, else its reason.
+pub fn submit_block(rpc: &mut impl Rpc, block: &[u8]) -> Result<Option<String>, Fail> {
+    let hex = crate::util::cutil::to_hex(block);
+    let r = call(rpc, "submitblock", &format!(r#"["{hex}"]"#))?;
+    Ok(r.as_cstr().map(|s| String::from_utf8_lossy(s).into_owned()))
+}
+
+/// The pool difficulty for the job pipeline: the network difficulty (so
+/// only shares that may be blocks come to `submit()`), at most `u32::MAX`.
+pub fn pool_difficulty(bits: u32) -> u32 {
+    let d = super::coinbase::network_difficulty(bits);
+    if d >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        d as u32
+    }
+}
+
+/// One connection's state: the payout, the extranonce1 and the recent
+/// templates by job ID (a share may arrive for an older one).
+pub struct Session {
+    payout: Vec<u8>,
+    extranonce1: Vec<u8>,
+    works: VecDeque<(u32, Arc<Work>)>,
+    next_id: u32,
+    tip: Option<[u8; 32]>,
+    fetched_ms: Option<u64>,
+}
+
+impl Session {
+    pub fn new(payout: Vec<u8>, extranonce1: Vec<u8>) -> Self {
+        Self {
+            payout,
+            extranonce1,
+            works: VecDeque::new(),
+            next_id: 1,
+            tip: None,
+            fetched_ms: None,
+        }
+    }
+}
+
+/// What the loop needs from the pool manager.
+pub trait Hooks {
+    /// stop, reconnect, shutdown or pause
+    fn exit_requested(&mut self) -> bool;
+    fn now_ms(&mut self) -> u64;
+    fn sleep_ms(&mut self, ms: u32);
+    /// A new job for the pipeline; `clean`: on a new block.
+    fn job(&mut self, work: &Work, job_id: u32, clean: bool, pool_difficulty: u32);
+}
+
+/// The loop of a connection; returns why it ended (None: exit requested).
+pub fn run(
+    rpc: &mut impl Rpc,
+    hooks: &mut impl Hooks,
+    session: &Mutex<Session>,
+    tag: &core::ffi::CStr,
+) -> Option<Fail> {
+    let lock = || session.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if hooks.exit_requested() {
+            return None;
+        }
+        let tip = match best_block_hash(rpc) {
+            Ok(t) => t,
+            Err(e) => return Some(e),
+        };
+        let now = hooks.now_ms();
+        let due = {
+            let s = lock();
+            s.tip != Some(tip)
+                || s.fetched_ms
+                    .map_or(true, |t| now.saturating_sub(t) >= REFRESH_MS)
+        };
+        if due {
+            let t = match template(rpc) {
+                Ok(t) => t,
+                Err(e) => return Some(e),
+            };
+            let (payout, en1) = {
+                let s = lock();
+                (s.payout.clone(), s.extranonce1.clone())
+            };
+            let work = match Work::new(t, &payout, TAG, &en1, EXTRANONCE2_LEN) {
+                Ok(w) => Arc::new(w),
+                Err(e) => {
+                    log!(Error, tag, "GBT: no coinbase for the template: {e:?}");
+                    return Some(Fail::Answer(gbt_parse::Error::Field("coinbase")));
+                }
+            };
+            let (id, clean) = {
+                let mut s = lock();
+                let prev = work.template.prev_hash;
+                let clean = s.tip != Some(prev);
+                let id = s.next_id;
+                s.next_id = s.next_id.wrapping_add(1).max(1);
+                s.works.push_back((id, work.clone()));
+                while s.works.len() > WORKS_KEPT {
+                    s.works.pop_front();
+                }
+                s.tip = Some(prev);
+                s.fetched_ms = Some(now);
+                (id, clean)
+            };
+            log!(
+                Info,
+                tag,
+                "GBT: template for height {} with {} transactions, job {id}{}",
+                work.template.height,
+                work.template.transactions.len(),
+                if clean { " (new block)" } else { "" }
+            );
+            hooks.job(&work, id, clean, pool_difficulty(work.template.bits));
+        }
+        // in steps, so a stop or pause is not kept waiting
+        let mut slept = 0;
+        while slept < POLL_MS {
+            if hooks.exit_requested() {
+                return None;
+            }
+            hooks.sleep_ms(100);
+            slept += 100;
+        }
+    }
+}
+
+/// What became of a share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Submitted {
+    /// below the network target (only the pool difficulty was met)
+    NoBlock,
+    /// the node took the block (its hash, display order hex)
+    Accepted(String),
+    /// the node refused the block, with its reason
+    Rejected(String),
+    /// the job is gone (older than the templates kept) or the share fields
+    /// do not fit it
+    Unknown,
+}
+
+/// A share of `job_id` (the result task's fields).
+pub fn submit(
+    rpc: &mut impl Rpc,
+    session: &Mutex<Session>,
+    job_id: &[u8],
+    extranonce2_hex: &[u8],
+    ntime: u32,
+    nonce: u32,
+    version: u32,
+) -> Result<Submitted, Fail> {
+    let id: Option<u32> = core::str::from_utf8(job_id)
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let work = {
+        let s = session.lock().unwrap_or_else(|e| e.into_inner());
+        id.and_then(|id| {
+            s.works
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, w)| w.clone())
+        })
+    };
+    let Some(work) = work else {
+        return Ok(Submitted::Unknown);
+    };
+    let Some((hash, block)) = work.solve(extranonce2_hex, ntime, nonce, version) else {
+        return Ok(Submitted::Unknown);
+    };
+    let Some(block) = block else {
+        return Ok(Submitted::NoBlock);
+    };
+    let mut display = hash;
+    display.reverse();
+    let hash = crate::util::cutil::to_hex(&display);
+    Ok(match submit_block(rpc, &block)? {
+        None => Submitted::Accepted(hash),
+        Some(reason) => Submitted::Rejected(reason),
+    })
+}
+
+/// `user:password` as an HTTP Basic credential (RFC 7617).
+pub fn basic_auth(credentials: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("Basic ");
+    for c in credentials.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// The payout address of a pool user (`address` or `address.worker`).
+pub fn payout_address(user: &str) -> &str {
+    user.split('.').next().unwrap_or("")
+}
+
+/// The node's RPC over HTTP (esp_http_client), one request per call.
+#[cfg(target_os = "espidf")]
+pub struct HttpRpc {
+    url: std::ffi::CString,
+    auth: std::ffi::CString,
+}
+
+#[cfg(target_os = "espidf")]
+impl HttpRpc {
+    pub fn new(ip: &str, port: u16, credentials: &[u8]) -> Option<Self> {
+        let host = if ip.contains(':') {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+        Some(Self {
+            url: std::ffi::CString::new(format!("http://{host}:{port}/")).ok()?,
+            auth: std::ffi::CString::new(basic_auth(credentials)).ok()?,
+        })
+    }
+}
+
+#[cfg(target_os = "espidf")]
+impl Rpc for HttpRpc {
+    fn post(
+        &mut self,
+        body: &[u8],
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
+    ) -> Result<(), Fail> {
+        use crate::idf::http_client::{Client, METHOD_POST};
+        let c = Client::new(&self.url, METHOD_POST, 30_000).ok_or(Fail::Connect)?;
+        c.set_header(c"Authorization", &self.auth);
+        c.set_header(c"Content-Type", c"application/json");
+        if c.open(body.len()) != crate::idf::ESP_OK {
+            return Err(Fail::Connect);
+        }
+        if c.write(body) != body.len() as core::ffi::c_int {
+            return Err(Fail::Connect);
+        }
+        if c.fetch_headers() < 0 {
+            return Err(Fail::Read);
+        }
+        let status = c.status();
+        // the node answers RPC errors with 500 and a JSON body
+        if status != 200 && status != 500 {
+            return Err(Fail::Http(status as u16));
+        }
+        // a PSRAM buffer: 4 KB per read keeps the task stack small
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = c.read(&mut buf);
+            if n < 0 {
+                return Err(Fail::Read);
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            sink(&buf[..n as usize]).map_err(Fail::Answer)?;
+        }
+    }
+}
+
+/// The node's RPC over a plain TCP connection (host builds: tools and
+/// tests).
+#[cfg(not(target_os = "espidf"))]
+pub struct HttpRpc {
+    addr: String,
+    auth: String,
+}
+
+#[cfg(not(target_os = "espidf"))]
+impl HttpRpc {
+    pub fn new(ip: &str, port: u16, credentials: &[u8]) -> Option<Self> {
+        let host = if ip.contains(':') {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+        Some(Self {
+            addr: format!("{host}:{port}"),
+            auth: basic_auth(credentials),
+        })
+    }
+}
+
+#[cfg(not(target_os = "espidf"))]
+impl Rpc for HttpRpc {
+    fn post(
+        &mut self,
+        body: &[u8],
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
+    ) -> Result<(), Fail> {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(&self.addr).map_err(|_| Fail::Connect)?;
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.addr,
+            self.auth,
+            body.len()
+        );
+        s.write_all(head.as_bytes()).map_err(|_| Fail::Connect)?;
+        s.write_all(body).map_err(|_| Fail::Connect)?;
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).map_err(|_| Fail::Read)?;
+        let end = answer
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or(Fail::Read)?;
+        let status: u16 = core::str::from_utf8(&answer[..end])
+            .ok()
+            .and_then(|h| h.split(' ').nth(1)?.parse().ok())
+            .ok_or(Fail::Read)?;
+        if status != 200 && status != 500 {
+            return Err(Fail::Http(status));
+        }
+        // (the node answers with a Content-Length, not chunked)
+        sink(&answer[end + 4..]).map_err(Fail::Answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node: the best block, a template per block, submitblock answers.
+    struct Node {
+        tip: u8,
+        submitted: Vec<Vec<u8>>,
+        templates_sent: u32,
+        fail: Option<Fail>,
+    }
+
+    fn template_json(tip: u8) -> String {
+        format!(
+            r#"{{"result":{{"version":536870912,"previousblockhash":"{:064x}","transactions":[],"coinbasevalue":5000000000,"curtime":1700000000,"bits":"207fffff","height":{},"default_witness_commitment":"6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"}},"error":null,"id":1}}"#,
+            tip,
+            tip as u32 + 1
+        )
+    }
+
+    impl Rpc for Node {
+        fn post(
+            &mut self,
+            body: &[u8],
+            sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
+        ) -> Result<(), Fail> {
+            if let Some(f) = self.fail.clone() {
+                return Err(f);
+            }
+            let body = String::from_utf8_lossy(body);
+            let answer = if body.contains("getbestblockhash") {
+                format!(r#"{{"result":"{:064x}","error":null,"id":1}}"#, self.tip)
+            } else if body.contains("getblocktemplate") {
+                self.templates_sent += 1;
+                template_json(self.tip)
+            } else if body.contains("submitblock") {
+                let hex = body.split("[\"").nth(1).unwrap().split('"').next().unwrap();
+                self.submitted.push(hex.as_bytes().to_vec());
+                r#"{"result":null,"error":null,"id":1}"#.to_string()
+            } else {
+                r#"{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":1}"#
+                    .to_string()
+            };
+            for c in answer.as_bytes().chunks(17) {
+                sink(c).map_err(Fail::Answer)?;
+            }
+            Ok(())
+        }
+    }
+
+    struct Fake<'a> {
+        node: &'a Mutex<Node>,
+        now: u64,
+        /// polls left before the loop is told to exit
+        polls: u32,
+        /// a new block after this many polls
+        new_block_at: Option<u32>,
+        jobs: Vec<(u32, bool, u32, u32)>,
+    }
+
+    impl Hooks for Fake<'_> {
+        fn exit_requested(&mut self) -> bool {
+            self.polls == 0
+        }
+        fn now_ms(&mut self) -> u64 {
+            self.now
+        }
+        fn sleep_ms(&mut self, ms: u32) {
+            self.now += ms as u64;
+            if self.now % POLL_MS as u64 == 0 {
+                self.polls -= 1;
+                if self.new_block_at == Some(self.polls) {
+                    self.node.lock().unwrap().tip += 1;
+                }
+            }
+        }
+        fn job(&mut self, work: &Work, job_id: u32, clean: bool, pool_difficulty: u32) {
+            self.jobs
+                .push((job_id, clean, work.template.height, pool_difficulty));
+        }
+    }
+
+    struct Shared<'a>(&'a Mutex<Node>);
+    impl Rpc for Shared<'_> {
+        fn post(
+            &mut self,
+            body: &[u8],
+            sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
+        ) -> Result<(), Fail> {
+            self.0.lock().unwrap().post(body, sink)
+        }
+    }
+
+    fn session() -> Mutex<Session> {
+        Mutex::new(Session::new(vec![0x51], vec![1, 2, 3, 4]))
+    }
+
+    #[test]
+    fn a_template_per_block_and_a_refresh_per_minute() {
+        let node = Mutex::new(Node {
+            tip: 7,
+            submitted: vec![],
+            templates_sent: 0,
+            fail: None,
+        });
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls: 40,
+            new_block_at: Some(35),
+            jobs: vec![],
+        };
+        let s = session();
+        assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
+        // the first template, a new block after 5 polls (10 s), the refresh
+        // 60 s after that
+        assert_eq!(f.jobs[0], (1, true, 8, 0));
+        assert_eq!(f.jobs[1], (2, true, 9, 0));
+        assert_eq!(f.jobs[2], (3, false, 9, 0));
+        assert_eq!(f.jobs.len(), 3);
+        assert_eq!(node.lock().unwrap().templates_sent, 3);
+    }
+
+    #[test]
+    fn a_share_becomes_a_block_and_old_jobs_are_known() {
+        let node = Mutex::new(Node {
+            tip: 7,
+            submitted: vec![],
+            templates_sent: 0,
+            fail: None,
+        });
+        let s = session();
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls: 1,
+            new_block_at: None,
+            jobs: vec![],
+        };
+        run(&mut Shared(&node), &mut f, &s, c"t");
+        // find a nonce for job 1 as the chips would (regtest target)
+        let work = s.lock().unwrap().works[0].1.clone();
+        let (nonce, _) = (0u32..)
+            .map(|n| {
+                (
+                    n,
+                    work.solve(b"00000000", 1_700_000_000, n, 0x2000_0000)
+                        .unwrap(),
+                )
+            })
+            .find(|(_, (_, b))| b.is_some())
+            .unwrap();
+        let r = submit(
+            &mut Shared(&node),
+            &s,
+            b"1",
+            b"00000000",
+            1_700_000_000,
+            nonce,
+            0x2000_0000,
+        );
+        assert!(matches!(r, Ok(Submitted::Accepted(_))), "{r:?}");
+        assert_eq!(node.lock().unwrap().submitted.len(), 1);
+        // an unknown job, a wrong extranonce2 length
+        assert_eq!(
+            submit(&mut Shared(&node), &s, b"9", b"00000000", 0, 0, 0),
+            Ok(Submitted::Unknown)
+        );
+        assert_eq!(
+            submit(&mut Shared(&node), &s, b"1", b"00", 0, 0, 0),
+            Ok(Submitted::Unknown)
+        );
+    }
+
+    #[test]
+    fn errors_end_the_connection() {
+        let node = Mutex::new(Node {
+            tip: 1,
+            submitted: vec![],
+            templates_sent: 0,
+            fail: Some(Fail::Http(401)),
+        });
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls: 10,
+            new_block_at: None,
+            jobs: vec![],
+        };
+        assert_eq!(
+            run(&mut Shared(&node), &mut f, &session(), c"t"),
+            Some(Fail::Http(401))
+        );
+        assert!(f.jobs.is_empty());
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(basic_auth(b"user:pass"), "Basic dXNlcjpwYXNz");
+        assert_eq!(basic_auth(b"ab"), "Basic YWI=");
+        assert_eq!(payout_address("bc1qabc.worker1"), "bc1qabc");
+        assert_eq!(payout_address("bc1qabc"), "bc1qabc");
+        assert_eq!(pool_difficulty(0x207f_ffff), 0);
+        assert_eq!(pool_difficulty(0x1d00_ffff), 1);
+        assert_eq!(pool_difficulty(0x1702_3a5f), u32::MAX);
+    }
+}

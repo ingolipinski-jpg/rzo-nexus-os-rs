@@ -186,6 +186,8 @@
     "STRATUM_PROTOCOL": "Protocol Stratum",
     "STRATUM_V1": "Stratum V1",
     "STRATUM_V2": "Stratum V2",
+    "STRATUM_GBT": "Bitcoin Core (solo, getblocktemplate)",
+    "STRATUM_GBT_HINT": "Minare solo pe propriul nod, fără pool intermediar. Gazdă și port: RPC-ul nodului (trebuie să permită acest miner: rpcbind, rpcallowip). Utilizator: adresa ta de plată. Parolă: rpcuser:rpcpassword.",
     "SV2_AUTHORITY_PUBKEY": "Cheie publică SV2 Authority",
     "SV2_AUTHORITY_PUBKEY_HINT": "Cheie opțională codificată în Base58 pentru verificarea certificatului serverului.",
     "SV2_REQUIRE_AUTH": "Necesită autentificare",

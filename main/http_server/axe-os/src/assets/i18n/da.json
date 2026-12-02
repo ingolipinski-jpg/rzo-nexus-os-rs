@@ -186,6 +186,8 @@
     "STRATUM_PROTOCOL": "Stratum-protokol",
     "STRATUM_V1": "Stratum V1",
     "STRATUM_V2": "Stratum V2",
+    "STRATUM_GBT": "Bitcoin Core (solo, getblocktemplate)",
+    "STRATUM_GBT_HINT": "Solo-mining mod din egen node uden pool imellem. Vært og port: nodens RPC (den skal tillade denne miner: rpcbind, rpcallowip). Bruger: din udbetalingsadresse. Adgangskode: rpcuser:rpcpassword.",
     "SV2_AUTHORITY_PUBKEY": "Offentlig SV2 Authority-nøgle",
     "SV2_AUTHORITY_PUBKEY_HINT": "Valgfri Base58-kodet nøgle til verifikation af servercertifikatet.",
     "SV2_CHANNEL_TYPE": "SV2-kanaltype",

@@ -331,7 +331,9 @@
                                 <nb-select formControlName="stratumProtocol">
                                     <nb-option [value]="0">{{ 'SETTINGS.STRATUM_V1' | translate }}</nb-option>
                                     <nb-option [value]="1">{{ 'SETTINGS.STRATUM_V2' | translate }}</nb-option>
+                                    <nb-option [value]="2">{{ 'SETTINGS.STRATUM_GBT' | translate }}</nb-option>
                                 </nb-select>
+                                <small *ngIf="form.controls['stratumProtocol'].value === 2">{{ 'SETTINGS.STRATUM_GBT_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
@@ -444,7 +446,9 @@
                                 <nb-select formControlName="fallbackStratumProtocol">
                                     <nb-option [value]="0">{{ 'SETTINGS.STRATUM_V1' | translate }}</nb-option>
                                     <nb-option [value]="1">{{ 'SETTINGS.STRATUM_V2' | translate }}</nb-option>
+                                    <nb-option [value]="2">{{ 'SETTINGS.STRATUM_GBT' | translate }}</nb-option>
                                 </nb-select>
+                                <small *ngIf="form.controls['fallbackStratumProtocol'].value === 2">{{ 'SETTINGS.STRATUM_GBT_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">

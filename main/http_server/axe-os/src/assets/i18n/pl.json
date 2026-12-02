@@ -186,6 +186,8 @@
     "STRATUM_PROTOCOL": "Protokół Stratum",
     "STRATUM_V1": "Stratum V1",
     "STRATUM_V2": "Stratum V2",
+    "STRATUM_GBT": "Bitcoin Core (solo, getblocktemplate)",
+    "STRATUM_GBT_HINT": "Kopanie solo na własnym węźle, bez puli pośredniczącej. Host i port: RPC węzła (musi dopuszczać tę koparkę: rpcbind, rpcallowip). Użytkownik: twój adres wypłaty. Hasło: rpcuser:rpcpassword.",
     "SV2_AUTHORITY_PUBKEY": "Publiczny klucz SV2 Authority",
     "SV2_AUTHORITY_PUBKEY_HINT": "Opcjonalny klucz zakodowany w Base58 do weryfikacji certyfikatu serwera.",
     "SV2_REQUIRE_AUTH": "Wymagaj uwierzytelniania",
