@@ -834,6 +834,9 @@ impl gbt_client::Hooks for GbtLoop<'_> {
     fn on_hold(&mut self) -> bool {
         gbt_client::on_hold()
     }
+    fn node_answered(&mut self) {
+        self.c.m.stats.with(|s| s.node_answered(now_us()));
+    }
     fn now_ms(&mut self) -> u64 {
         now_us() / 1000
     }

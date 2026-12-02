@@ -94,6 +94,12 @@ impl PoolStats {
         }
     }
 
+    /// A Bitcoin Core node answered (solo mining: there are no share
+    /// responses; its answers feed the watchdog instead).
+    pub fn node_answered(&mut self, now_us: u64) {
+        self.s.last_response_us = now_us;
+    }
+
     pub fn share_result(&mut self, pool: i32, accepted: bool, now_us: u64) {
         if accepted {
             self.shares_accepted(pool, 1, now_us);

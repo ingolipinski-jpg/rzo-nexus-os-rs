@@ -320,6 +320,9 @@ pub trait Hooks {
     fn exit_requested(&mut self) -> bool;
     /// templates on hold (`on_hold()`)
     fn on_hold(&mut self) -> bool;
+    /// the node answered (`waitfornewblock` or the best block hash): the
+    /// watchdog's sign of life, as share responses are for a pool
+    fn node_answered(&mut self);
     fn now_ms(&mut self) -> u64;
     fn sleep_ms(&mut self, ms: u32);
     /// A new job for the pipeline; `clean`: on a new block.
@@ -375,6 +378,7 @@ pub fn run(
                 Err(e) => return Some(e),
             },
         };
+        hooks.node_answered();
         let now = hooks.now_ms();
         // a new block: at once an empty job on it, then the full template
         let before = {
@@ -838,6 +842,8 @@ mod tests {
         contents: Vec<(u64, usize)>,
         /// on hold after this many polls
         hold_at: Option<u32>,
+        /// node answers seen
+        answers: u32,
     }
 
     impl Hooks for Fake<'_> {
@@ -848,6 +854,9 @@ mod tests {
         }
         fn on_hold(&mut self) -> bool {
             self.hold_at.is_some_and(|h| self.polls <= h)
+        }
+        fn node_answered(&mut self) {
+            self.answers += 1;
         }
         fn now_ms(&mut self) -> u64 {
             self.now
@@ -904,6 +913,7 @@ mod tests {
             jobs: vec![],
             contents: vec![],
             hold_at: None,
+            answers: 0,
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
@@ -931,11 +941,14 @@ mod tests {
             jobs: vec![],
             contents: vec![],
             hold_at: None,
+            answers: 0,
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
-        // no sleeping: the node answers on the new block
+        // no sleeping: the node answers on the new block; each answer is a
+        // sign of life
         assert_eq!(f.now, 0);
+        assert!(f.answers >= 4);
         assert_eq!(f.jobs, [(1, true, 8, 0), (2, true, 9, 0), (3, false, 9, 0)]);
         assert_eq!(node.lock().unwrap().templates_sent, 2);
     }
@@ -958,6 +971,7 @@ mod tests {
             jobs: vec![],
             contents: vec![],
             hold_at: None,
+            answers: 0,
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
@@ -1016,6 +1030,7 @@ mod tests {
             jobs: vec![],
             contents: vec![],
             hold_at: Some(5),
+            answers: 0,
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
@@ -1044,6 +1059,7 @@ mod tests {
             jobs: vec![],
             contents: vec![],
             hold_at: None,
+            answers: 0,
         };
         run(&mut Shared(&node), &mut f, &s, c"t");
         // find a nonce for job 1 as the chips would (regtest target)
@@ -1098,6 +1114,7 @@ mod tests {
             jobs: vec![],
             contents: vec![],
             hold_at: None,
+            answers: 0,
         };
         assert_eq!(
             run(&mut Shared(&node), &mut f, &session(), c"t"),
