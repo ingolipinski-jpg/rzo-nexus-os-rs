@@ -156,12 +156,13 @@ fn address_to_script_pubkey(addr: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    // SegWit (bech32/bech32m) with mainnet HRP "bc"; anything else falls
-    // through to Base58, as in the C version.
+    // SegWit (bech32/bech32m) of the Bitcoin networks: "bc" (mainnet), "tb"
+    // (testnet, signet), "bcrt" (regtest); anything else falls through to
+    // Base58.
     if let Some((_, version, program)) = core::str::from_utf8(addr)
         .ok()
         .and_then(|s| bech32::segwit::decode(s).ok())
-        .filter(|(hrp, _, _)| *hrp == bech32::hrp::BC)
+        .filter(|(hrp, _, _)| [bech32::hrp::BC, bech32::hrp::TB, bech32::hrp::BCRT].contains(hrp))
     {
         let prefix = match (version.to_u8(), program.len()) {
             (0, 20) => [OP_0, OP_PUSHDATA_20],
@@ -178,8 +179,10 @@ fn address_to_script_pubkey(addr: &[u8]) -> Option<Vec<u8>> {
         .ok()
         .filter(|raw| raw.len() == 25)?;
     let hash160 = &raw[1..21];
+    // P2PKH and P2SH of mainnet (0x00, 0x05) and of the test networks
+    // (0x6f, 0xc4)
     match raw[0] {
-        0x00 => Some(
+        0x00 | 0x6f => Some(
             [
                 &[OP_DUP, OP_HASH160, OP_PUSHDATA_20][..],
                 hash160,
@@ -187,7 +190,7 @@ fn address_to_script_pubkey(addr: &[u8]) -> Option<Vec<u8>> {
             ]
             .concat(),
         ),
-        0x05 => Some([&[OP_HASH160, OP_PUSHDATA_20][..], hash160, &[OP_EQUAL]].concat()),
+        0x05 | 0xc4 => Some([&[OP_HASH160, OP_PUSHDATA_20][..], hash160, &[OP_EQUAL]].concat()),
         _ => None,
     }
 }
@@ -484,6 +487,31 @@ mod tests {
     );
 
     #[test]
+    fn all_bitcoin_networks_like_the_solo_mining_coinbase() {
+        // the verification and the GBT coinbase decode addresses each on
+        // their own; they must agree for every Bitcoin network
+        for addr in [
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+            "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+            "bcrt1qfqpfh2ezuuv9ak5qjp6tepxavlem77xszsj5zs",
+            "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+            "mfcHP2WMCVLsVZA8yrovmhMgxNFW9r98xw",
+            "2MsLZ5FqqYpjM1Q1W4X81zMVZTF9gdbhVwd",
+        ] {
+            assert_eq!(
+                address_to_script_pubkey(addr.as_bytes()),
+                crate::pool::gbt::payout_script(addr),
+                "{addr}"
+            );
+            assert!(address_to_script_pubkey(addr.as_bytes()).is_some(), "{addr}");
+        }
+        // other networks' bech32 stays unknown
+        assert_eq!(address_to_script_pubkey(b"ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9"), None);
+    }
+
+    #[test]
     fn addresses_to_script_pubkey() {
         for (addr, spk) in [P2PKH, P2WPKH, P2WSH, P2TR] {
             assert_eq!(
@@ -498,9 +526,14 @@ mod tests {
             (23, vec![OP_HASH160, OP_PUSHDATA_20], OP_EQUAL)
         );
 
-        // testnet, mixed case, wrong witness program length, garbage
+        // testnet (since solo mining), the same program as on mainnet
+        assert_eq!(
+            address_to_script_pubkey(b"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"),
+            address_to_script_pubkey(b"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+        );
+
+        // mixed case, wrong witness program length, garbage
         for addr in [
-            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
             "bc1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
             "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs",
             "not an address",

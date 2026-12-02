@@ -851,13 +851,28 @@ impl gbt_client::Hooks for GbtLoop<'_> {
         let floor = config::get_u64(b"stratumdiff", k::STRATUM_DIFFICULTY as u64);
         let difficulty = difficulty.max(floor.min(u32::MAX as u64) as u32);
         c.m.work_arrived(c.t);
+        let job = work.job(job_id);
+        // verified as an SV2 extended job (V2Loop::extended_job())
+        let mut c1 = crate::util::cutil::to_hex(&job.coinbase_prefix);
+        c1 += &crate::util::cutil::to_hex(&job.extranonce_prefix);
+        let c2 = crate::util::cutil::to_hex(&job.coinbase_suffix);
+        if let (Ok(c1), Ok(c2)) = (CString::new(c1), CString::new(c2)) {
+            c.m.process_coinbase_v2(
+                pool,
+                &c1,
+                &c2,
+                job.version,
+                job.nbits,
+                gbt_client::EXTRANONCE2_LEN as i32,
+            );
+        }
         c.m.stats.with(|s| {
             s.set_network_difficulty(pool as i32, work.template.bits);
             s.set_pool_difficulty(pool as i32, difficulty);
         });
         crate::mining::jobs::sv2_extended(
             pool as c_int,
-            work.job(job_id),
+            job,
             clean,
             gbt_client::EXTRANONCE2_LEN as u8,
             SV2_VERSION_MASK,
@@ -1087,9 +1102,20 @@ impl V1Hooks for DispatchCtx<'_> {
     }
 }
 
-/// The verification settings of a pool.
-fn verify_config(pool: c_int) -> VerifyConfig {
+/// The verification settings of a pool. Solo mining (GBT) is always
+/// verified, strictly and enforced: the miner builds the coinbase itself, so
+/// anything but the whole value to the user's address is a bug, and mining
+/// on would pay someone else.
+pub(crate) fn verify_config(pool: c_int) -> VerifyConfig {
     let primary = pool == 0;
+    let protocol = config::get_u16(if primary { b"sv2_proto" } else { b"fbsv2_proto" }, 0);
+    if protocol == PROTOCOL_GBT {
+        return VerifyConfig {
+            mode: 2,
+            max_fee: 0,
+            force: true,
+        };
+    }
     VerifyConfig {
         mode: config::get_u16(
             if primary {

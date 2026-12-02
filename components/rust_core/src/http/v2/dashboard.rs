@@ -343,7 +343,8 @@ pub(crate) fn get(req: &mut Request) -> EspErr {
     let cbs = [coinbase_info(0), coinbase_info(1)];
     for (p, info) in cbs.iter().enumerate() {
         let c = &mut d.coinbase[p];
-        c.verify_mode = cfg::coinbase_verify_mode(p);
+        // the mode in force (always on for solo mining)
+        c.verify_mode = crate::pool::manager::verify_config(p as core::ffi::c_int).mode;
         c.max_fee = cfg::coinbase_max_fee(p);
         c.force = cfg::coinbase_verify_force(p);
         // nothing decoded before the manager exists
