@@ -26,6 +26,10 @@ pub const POLL_MS: u32 = 2000;
 /// a `waitfornewblock` ends after this long (ms) without a block, so a
 /// stop or pause is not kept waiting
 pub const WAIT_MS: u32 = 1000;
+/// no new block for this long (ms): the node counts as stuck (no peers, a
+/// stalled sync) and the connection ends, for a reconnect or the failover;
+/// by chance on mainnet about once in three years
+pub const STALE_MS: u64 = 2 * 3600 * 1000;
 /// the coinbase tag after the height
 pub const TAG: &[u8] = b"/nerd-os-rs/";
 /// the extranonce2 the job task rolls (and the CAN slave ID in its top bits)
@@ -42,6 +46,8 @@ pub enum Fail {
     Http(u16),
     /// the connection broke while reading
     Read,
+    /// no new block for `STALE_MS`
+    Stale,
     Answer(gbt_parse::Error),
 }
 
@@ -339,6 +345,8 @@ pub fn run(
     let lock = || session.lock().unwrap_or_else(|e| e.into_inner());
     // the node tells about a new block at once, else it is asked
     let mut long_poll = true;
+    // the tip and since when (ms)
+    let mut tip_since: Option<([u8; 32], u64)> = None;
     loop {
         if hooks.exit_requested() {
             return None;
@@ -380,6 +388,20 @@ pub fn run(
         };
         hooks.node_answered();
         let now = hooks.now_ms();
+        match tip_since {
+            Some((t, since)) if t == tip => {
+                if now.saturating_sub(since) >= STALE_MS {
+                    log!(
+                        Error,
+                        tag,
+                        "GBT: no new block from the node for {} h: stuck (no peers, a stalled sync?)",
+                        STALE_MS / 3_600_000
+                    );
+                    return Some(Fail::Stale);
+                }
+            }
+            _ => tip_since = Some((tip, now)),
+        }
         // a new block: at once an empty job on it, then the full template
         let before = {
             let s = lock();
@@ -951,6 +973,44 @@ mod tests {
         assert!(f.answers >= 4);
         assert_eq!(f.jobs, [(1, true, 8, 0), (2, true, 9, 0), (3, false, 9, 0)]);
         assert_eq!(node.lock().unwrap().templates_sent, 2);
+    }
+
+    #[test]
+    fn a_node_without_new_blocks_is_stuck() {
+        let node = Mutex::new(Node {
+            tip: 7,
+            submitted: vec![],
+            templates_sent: 0,
+            fail: None,
+            mining_info: false,
+            waits: None,
+        });
+        let polls = (STALE_MS / POLL_MS as u64) as u32 + 10;
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls,
+            new_block_at: None,
+            jobs: vec![],
+            contents: vec![],
+            hold_at: None,
+            answers: 0,
+        };
+        let s = session();
+        assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), Some(Fail::Stale));
+        assert_eq!(f.now, STALE_MS);
+        // a new block in time keeps it going
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls,
+            new_block_at: Some(polls / 2),
+            jobs: vec![],
+            contents: vec![],
+            hold_at: None,
+            answers: 0,
+        };
+        assert_eq!(run(&mut Shared(&node), &mut f, &session(), c"t"), None);
     }
 
     #[test]

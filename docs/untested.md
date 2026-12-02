@@ -172,4 +172,6 @@ Tested by Claude on the Q1373 (2026-12-02):
 Not tested:
 - a real mainnet block (the same code path as the full regtest block);
 - testnet/signet;
-- GBT as the fallback pool and as the secondary in dual mode.
+- GBT as the fallback pool and as the secondary in dual mode;
+- a node that answers but has no new block for 2 h (`STALE_MS`: the
+  connection ends, reconnect or failover; host tests only).
