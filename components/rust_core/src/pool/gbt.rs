@@ -11,6 +11,44 @@
 use crate::mining::sha256d;
 use crate::util::ajson::Json;
 
+/// The output script for a payout address: SegWit v0/v1 for mainnet
+/// (`bc1`), testnet/signet (`tb1`) and regtest (`bcrt1`), P2PKH and P2SH
+/// for mainnet and testnet. The Base58Check checksum is verified (a typo
+/// must not send a block reward to a script nobody owns).
+pub fn payout_script(addr: &str) -> Option<Vec<u8>> {
+    if let Ok((hrp, version, program)) = bech32::segwit::decode(addr) {
+        if ![bech32::hrp::BC, bech32::hrp::TB, bech32::hrp::BCRT].contains(&hrp) {
+            return None;
+        }
+        let v = version.to_u8();
+        let op = match v {
+            0 => 0x00,
+            1..=16 => 0x50 + v,
+            _ => return None,
+        };
+        if !(2..=40).contains(&program.len()) || (v == 0 && ![20, 32].contains(&program.len())) {
+            return None;
+        }
+        return Some([&[op, program.len() as u8][..], &program].concat());
+    }
+    let raw = bs58::decode(addr)
+        .into_vec()
+        .ok()
+        .filter(|r| r.len() == 25)?;
+    let check = sha256d(&raw[..21]);
+    if raw[21..] != check[..4] {
+        return None;
+    }
+    let hash160 = &raw[1..21];
+    match raw[0] {
+        // P2PKH
+        0x00 | 0x6f => Some([&[0x76, 0xa9, 0x14][..], hash160, &[0x88, 0xac]].concat()),
+        // P2SH
+        0x05 | 0xc4 => Some([&[0xa9, 0x14][..], hash160, &[0x87]].concat()),
+        _ => None,
+    }
+}
+
 /// The parts of a template that a block is built from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Template {
@@ -273,6 +311,96 @@ pub fn block(t: &Template, header: &[u8; 80], coinbase: &Coinbase, extranonce: &
     b
 }
 
+/// The bytes of extranonce1 plus extranonce2 for a share: `extranonce1`
+/// as given to the job, `extranonce2` as the share's hex.
+fn extranonce(extranonce1: &[u8], extranonce2_hex: &[u8]) -> Option<Vec<u8>> {
+    if extranonce2_hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = extranonce1.to_vec();
+    for p in extranonce2_hex.chunks(2) {
+        out.push(u8::from_str_radix(core::str::from_utf8(p).ok()?, 16).ok()?);
+    }
+    Some(out)
+}
+
+/// A template made ready for mining: its coinbase (around
+/// `extranonce1` plus the miner's extranonce2) and merkle branches.
+#[derive(Clone, Debug)]
+pub struct Work {
+    pub template: Template,
+    pub coinbase: Coinbase,
+    pub branches: Vec<[u8; 32]>,
+    pub extranonce1: Vec<u8>,
+}
+
+impl Work {
+    /// `extranonce1` keeps miners with the same payout address apart (their
+    /// coinbases, and so their work, would be the same otherwise);
+    /// `extranonce2_len` bytes are rolled by the job task.
+    pub fn new(
+        template: Template,
+        payout_script: &[u8],
+        tag: &[u8],
+        extranonce1: &[u8],
+        extranonce2_len: usize,
+    ) -> Result<Self, Error> {
+        let coinbase = Coinbase::new(
+            &template,
+            payout_script,
+            tag,
+            extranonce1.len() + extranonce2_len,
+        )?;
+        let txids: Vec<[u8; 32]> = template.transactions.iter().map(|t| t.txid).collect();
+        Ok(Self {
+            branches: merkle_branches(&txids),
+            template,
+            coinbase,
+            extranonce1: extranonce1.to_vec(),
+        })
+    }
+
+    /// The job for the job pipeline (the SV2 extended job carries exactly
+    /// these parts, in binary).
+    pub fn job(&self, job_id: u32) -> crate::pool::stratum_v2::session::ExtendedJob {
+        let t = &self.template;
+        crate::pool::stratum_v2::session::ExtendedJob {
+            job_id,
+            version: t.version,
+            prev_hash: t.prev_hash,
+            ntime: t.curtime,
+            nbits: t.bits,
+            merkle_path: self.branches.clone(),
+            coinbase_prefix: self.coinbase.prefix.clone(),
+            coinbase_suffix: self.coinbase.suffix.clone(),
+            extranonce_prefix: self.extranonce1.clone(),
+        }
+    }
+
+    /// The share as a block: its header hash (internal order) and, if the
+    /// hash meets the network target, the block for `submitblock`.
+    pub fn solve(
+        &self,
+        extranonce2_hex: &[u8],
+        ntime: u32,
+        nonce: u32,
+        version: u32,
+    ) -> Option<([u8; 32], Option<Vec<u8>>)> {
+        let en = extranonce(&self.extranonce1, extranonce2_hex)?;
+        if en.len() != self.coinbase.extranonce_len {
+            return None;
+        }
+        let root = crate::mining::merkle_root(&self.coinbase.tx(&en), &self.branches);
+        let mut t = self.template.clone();
+        t.version = version;
+        let h = header(&t, &root, ntime, nonce);
+        let hash = sha256d(&h);
+        let block =
+            meets_target(&hash, &target(t.bits)).then(|| block(&t, &h, &self.coinbase, &en));
+        Some((hash, block))
+    }
+}
+
 /// The target of `bits` as a little-endian 256-bit number.
 pub fn target(bits: u32) -> [u8; 32] {
     let mut t = [0u8; 32];
@@ -341,6 +469,44 @@ mod tests {
                 .fold(coinbase, |r, b| sha256d(&[r, *b].concat()));
             assert_eq!(folded, level[0], "{n} transactions");
         }
+    }
+
+    #[test]
+    fn payout_scripts() {
+        // BIP 173/350 test vectors
+        assert_eq!(
+            payout_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").map(|s| s[..2].to_vec()),
+            Some(vec![0x00, 0x14])
+        );
+        assert_eq!(
+            payout_script("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7")
+                .map(|s| s[..2].to_vec()),
+            Some(vec![0x00, 0x20])
+        );
+        assert_eq!(
+            payout_script("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0")
+                .map(|s| s[..2].to_vec()),
+            Some(vec![0x51, 0x20])
+        );
+        assert_eq!(
+            payout_script("bcrt1qfqpfh2ezuuv9ak5qjp6tepxavlem77xszsj5zs").map(|s| s.len()),
+            Some(22)
+        );
+        // P2PKH (genesis address), P2SH; a broken checksum is refused
+        assert_eq!(
+            payout_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").map(|s| s[..3].to_vec()),
+            Some(vec![0x76, 0xa9, 0x14])
+        );
+        assert_eq!(
+            payout_script("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy").map(|s| s[..2].to_vec()),
+            Some(vec![0xa9, 0x14])
+        );
+        assert_eq!(payout_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb"), None);
+        assert_eq!(
+            payout_script("ltc1qw508d6qejxtdg4c5ksdxwrs8wq3r96w4zyv8a6"),
+            None
+        );
+        assert_eq!(payout_script(""), None);
     }
 
     #[test]
