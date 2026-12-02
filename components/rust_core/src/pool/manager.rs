@@ -840,6 +840,10 @@ impl gbt_client::Hooks for GbtLoop<'_> {
     fn job(&mut self, work: &crate::pool::gbt::Work, job_id: u32, clean: bool, difficulty: u32) {
         let c = self.c;
         let pool = c.t.pool;
+        // the suggested difficulty as the floor: on regtest/testnet almost
+        // every share would be a block, one submitblock each
+        let floor = config::get_u64(b"stratumdiff", k::STRATUM_DIFFICULTY as u64);
+        let difficulty = difficulty.max(floor.min(u32::MAX as u64) as u32);
         c.m.work_arrived(c.t);
         c.m.stats.with(|s| {
             s.set_network_difficulty(pool as i32, work.template.bits);
