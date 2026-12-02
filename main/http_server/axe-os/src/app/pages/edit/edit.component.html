@@ -408,7 +408,7 @@
                                 translate
                                 }}</nb-checkbox>
                         </div>
-                        <div class="form-row" style="align-items: flex-start;">
+                        <div class="form-row" style="align-items: flex-start;" *ngIf="form.controls['stratumProtocol'].value !== 2">
                             <nb-checkbox [checked]="form.controls['coinbaseVerifyMode'].value > 0"
                                          (checkedChange)="toggleCoinbaseVerify($event, 'coinbaseVerifyMode', 'lastCoinbaseVerifyMode')"
                                          style="margin-top: 6px;">
@@ -526,7 +526,7 @@
                                 |
                                 translate }}</nb-checkbox>
                         </div>
-                        <div class="form-row" style="align-items: flex-start;">
+                        <div class="form-row" style="align-items: flex-start;" *ngIf="form.controls['fallbackStratumProtocol'].value !== 2">
                             <nb-checkbox [checked]="form.controls['fallbackCoinbaseVerifyMode'].value > 0"
                                          (checkedChange)="toggleCoinbaseVerify($event, 'fallbackCoinbaseVerifyMode', 'lastFallbackCoinbaseVerifyMode')"
                                          style="margin-top: 6px;">

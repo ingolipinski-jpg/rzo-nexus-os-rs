@@ -81,9 +81,9 @@ export class HomeGaiaComponent extends HomeComponent {
   // `seed` varies the shape per metric; width/height match the SVG viewBox.
   private static readonly SPARK_W = 90;
   private static readonly SPARK_H = 28;
-  /** How many values the pool card shows (diff, best, rejected; ping and loss if supported; the share in dual pool mode). */
+  /** How many values the pool card shows (diff, best, rejected but not for solo mining; ping and loss if supported; the share in dual pool mode). */
   public poolStatCount(pool: any): number {
-    return 3 + (this.supportsPing(pool?.host) ? 2 : 0) + (this.isDualPool ? 1 : 0);
+    return (pool?.activeProtocol === 2 ? 2 : 3) + (this.supportsPing(pool?.host) ? 2 : 0) + (this.isDualPool ? 1 : 0);
   }
 
   public get sparkW(): number { return HomeGaiaComponent.SPARK_W; }
