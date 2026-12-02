@@ -238,6 +238,11 @@
               <span class="nerd-pool__stat-value"><ng-container *ngIf="splitHumanReadable(pool?.bestDiff | humanReadable) as bd">{{ bd.value }}<span class="u" *ngIf="bd.unit">{{ bd.unit }}</span></ng-container></span>
               <span class="nerd-pool__stat-label">{{ 'HOME.BEST_DIFF_BOOT' | translate }}</span>
             </div>
+            <!-- solo mining (GBT): the node's last block and how long ago -->
+            <div class="nerd-pool__stat" *ngIf="pool?.activeProtocol === 2 && pool?.blockHeight">
+              <span class="nerd-pool__stat-value">{{ pool.blockHeight | number:'1.0-0' }}</span>
+              <span class="nerd-pool__stat-label">{{ blockAge(pool.blockAge) }}</span>
+            </div>
             <div class="nerd-pool__stat" *ngIf="pool?.activeProtocol !== 2">
               <span class="nerd-pool__stat-value" [class.is-bad]="rejectRate(idx) > 0">{{ rejectRate(idx) | number:'1.2-2' }}<span class="u">%</span></span>
               <span class="nerd-pool__stat-label">{{ 'HOME.REJECTED' | translate }}</span>

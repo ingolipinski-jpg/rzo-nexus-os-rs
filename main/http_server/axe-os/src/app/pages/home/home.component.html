@@ -339,6 +339,11 @@
 
                         <!-- RIGHT: Shares + Rejected -->
                         <div class="pool-tile-metricbar__right">
+                          <!-- solo mining (GBT): the node's last block and how long ago -->
+                          <div class="pool-tile-metricbar__shares" *ngIf="pool?.activeProtocol === 2 && pool?.blockHeight">
+                            <div class="pool-tile-metricbar__shares-label">{{ blockAge(pool.blockAge) }}</div>
+                            <div class="pool-tile-metricbar__shares-value">{{ pool.blockHeight | number: '1.0-0' }}</div>
+                          </div>
                           <div class="pool-tile-metricbar__shares" *ngIf="pool?.activeProtocol !== 2">
                             <div class="pool-tile-metricbar__shares-label">{{ 'HOME.SHARES' | translate }}</div>
                             <div class="pool-tile-metricbar__shares-value">{{ (pool.accepted ?? 0) | number: '1.0-0' }}</div>

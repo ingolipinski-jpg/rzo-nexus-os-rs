@@ -8,7 +8,9 @@ export interface IPool {
     bestDiff: number,
     pingRtt: number,
     pingLoss: number,
-    activeProtocol: number, // running protocol (0=SV1, 1=SV2) — may differ from config until reboot
+    activeProtocol: number, // running protocol (0=SV1, 1=SV2, 2=GBT) — may differ from config until reboot
+    blockHeight?: number, // GBT: the node's last block
+    blockAge?: number,    // GBT: its age in seconds
     encrypted: boolean,    // true if SV2+Noise or SV1+TLS
     // for compatibility reasons only transient here
     // to not have duplicated data in the info endpoint

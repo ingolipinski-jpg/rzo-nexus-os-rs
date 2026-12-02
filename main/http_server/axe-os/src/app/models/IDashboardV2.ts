@@ -59,6 +59,9 @@ export interface IDashboardV2Pool {
     user: string;
     connected: boolean;
     activeProtocol: number;
+    /** GBT: the node's last block and its age in seconds */
+    blockHeight?: number;
+    blockAge?: number;
     encrypted: boolean;
     accepted: number;
     rejected: number;

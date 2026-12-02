@@ -312,6 +312,10 @@ pub struct Task {
     resolved_ip: Mutex<String>,
     /// when the reconnect timer fires next, 0: stopped
     timer_due_us: Mutex<u64>,
+    /// GBT: the node's last block (0: none yet) and when it came (seconds
+    /// since boot)
+    block_height: AtomicU32,
+    block_seen_s: AtomicU32,
 }
 
 impl Task {
@@ -337,6 +341,8 @@ impl Task {
             stack_low: AtomicU32::new(0),
             resolved_ip: Mutex::new(String::new()),
             timer_due_us: Mutex::new(0),
+            block_height: AtomicU32::new(0),
+            block_seen_s: AtomicU32::new(0),
         }
     }
 
@@ -851,6 +857,12 @@ impl gbt_client::Hooks for GbtLoop<'_> {
         let floor = config::get_u64(b"stratumdiff", k::STRATUM_DIFFICULTY as u64);
         let difficulty = difficulty.max(floor.min(u32::MAX as u64) as u32);
         c.m.work_arrived(c.t);
+        if clean {
+            // the template is for the block after the node's last one
+            c.t.block_height
+                .store(work.template.height.saturating_sub(1), Release);
+            c.t.block_seen_s.store((now_us() / 1_000_000) as u32, Release);
+        }
         let job = work.job(job_id);
         // verified as an SV2 extended job (V2Loop::extended_job())
         let mut c1 = crate::util::cutil::to_hex(&job.coinbase_prefix);
@@ -1694,6 +1706,13 @@ impl Manager {
                     .map(CStr::to_owned),
                 protocol: cfg[i].protocol as c_int,
                 encrypted: cfg[i].is_sv2() || cfg[i].tls,
+                block: self.task(i).and_then(|t| {
+                    let h = t.block_height.load(Acquire);
+                    let since = t.block_seen_s.load(Acquire);
+                    let now = (now_us() / 1_000_000) as u32;
+                    (cfg[i].protocol == PROTOCOL_GBT && h > 0)
+                        .then(|| (h, now.saturating_sub(since)))
+                }),
             }
         };
         let fallback = !self.is_dual();

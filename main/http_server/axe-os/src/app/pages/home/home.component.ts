@@ -79,6 +79,7 @@ import { maxAsicTemp,
   BAR_LIMITS,
   poolDiff,
   protoLabel,
+  blockAge,
   abbrevMiddle,
   getAsicFrequencyBoundsFromAsic,
   FreqBounds,
@@ -450,6 +451,7 @@ export class HomeComponent implements AfterViewChecked, OnInit, OnDestroy {
 
   public poolDiff = poolDiff;
   public protoLabel = protoLabel;
+  public blockAge = blockAge;
   public abbrevMiddle = abbrevMiddle;
   // --- GraphGuard
   // Step-Confirmation: how many consecutive "suspicious" samples in the same direction
