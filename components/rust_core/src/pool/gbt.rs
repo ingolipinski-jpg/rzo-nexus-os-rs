@@ -341,6 +341,36 @@ fn extranonce(extranonce1: &[u8], extranonce2_hex: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The works alive: each holds its template's transactions, megabytes on
+/// mainnet (the GitHub update waits for them to be gone).
+static LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn live_works() -> usize {
+    LIVE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Debug)]
+struct Live;
+
+impl Live {
+    fn new() -> Self {
+        LIVE.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Live
+    }
+}
+
+impl Clone for Live {
+    fn clone(&self) -> Self {
+        Live::new()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// A template made ready for mining: its coinbase (around
 /// `extranonce1` plus the miner's extranonce2) and merkle branches.
 #[derive(Clone, Debug)]
@@ -349,6 +379,7 @@ pub struct Work {
     pub coinbase: Coinbase,
     pub branches: Vec<[u8; 32]>,
     pub extranonce1: Vec<u8>,
+    _live: Live,
 }
 
 impl Work {
@@ -374,6 +405,7 @@ impl Work {
             template,
             coinbase,
             extranonce1: extranonce1.to_vec(),
+            _live: Live::new(),
         })
     }
 

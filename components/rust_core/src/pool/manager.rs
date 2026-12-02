@@ -831,6 +831,9 @@ impl gbt_client::Hooks for GbtLoop<'_> {
             || crate::power::mgmt::is_shutdown()
             || crate::mining::pause::pools_paused()
     }
+    fn on_hold(&mut self) -> bool {
+        gbt_client::on_hold()
+    }
     fn now_ms(&mut self) -> u64 {
         now_us() / 1000
     }

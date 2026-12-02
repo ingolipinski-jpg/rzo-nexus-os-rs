@@ -372,8 +372,36 @@ impl Drop for PmLock {
     }
 }
 
+/// The solo mining templates (megabytes in PSRAM) on hold while it lives,
+/// so the web UI image fits.
+struct TemplateHold;
+
+impl TemplateHold {
+    fn new() -> TemplateHold {
+        use crate::pool::gbt_client;
+        gbt_client::hold(true);
+        // a template being read is dropped when it is complete
+        let mut waited = 0;
+        while gbt_client::templates_in_memory() && waited < 30_000 {
+            delay_ms(100);
+            waited += 100;
+        }
+        if waited > 0 {
+            log!(Info, TAG, "solo mining templates released after {waited} ms");
+        }
+        TemplateHold
+    }
+}
+
+impl Drop for TemplateHold {
+    fn drop(&mut self) {
+        crate::pool::gbt_client::hold(false);
+    }
+}
+
 fn update(start_url: &[u8], keep_config: bool) -> EspErr {
     let mut url = CString::new(&start_url[..start_url.len().min(URL_SIZE - 1)]).unwrap_or_default();
+    let _hold = TemplateHold::new();
     // the web UI part in PSRAM (one partition at a time)
     let mut www = Vec::new();
     if www.try_reserve_exact(WWW_LEN as usize).is_err() {

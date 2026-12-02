@@ -250,10 +250,48 @@ impl Session {
     }
 }
 
+/// Templates on hold: an update needs the PSRAM (the web UI image, 3 MB).
+static HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Puts the templates on hold (`true`): the connections drop theirs and
+/// read no new ones until released.
+pub fn hold(on: bool) {
+    HOLD.store(on, core::sync::atomic::Ordering::Release);
+}
+
+pub fn on_hold() -> bool {
+    HOLD.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Templates being read now.
+static READING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether templates still take memory (read or kept).
+pub fn templates_in_memory() -> bool {
+    READING.load(core::sync::atomic::Ordering::Acquire) > 0 || super::gbt::live_works() > 0
+}
+
+struct Reading;
+
+impl Reading {
+    fn new() -> Self {
+        READING.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Reading
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// What the loop needs from the pool manager.
 pub trait Hooks {
     /// stop, reconnect, shutdown or pause
     fn exit_requested(&mut self) -> bool;
+    /// templates on hold (`on_hold()`)
+    fn on_hold(&mut self) -> bool;
     fn now_ms(&mut self) -> u64;
     fn sleep_ms(&mut self, ms: u32);
     /// A new job for the pipeline; `clean`: on a new block.
@@ -271,6 +309,19 @@ pub fn run(
     loop {
         if hooks.exit_requested() {
             return None;
+        }
+        if hooks.on_hold() {
+            {
+                let mut s = lock();
+                if !s.works.is_empty() {
+                    log!(Info, tag, "GBT: templates on hold, memory released");
+                }
+                s.works.clear();
+                s.tip = None;
+                s.fetched_ms = None;
+            }
+            hooks.sleep_ms(100);
+            continue;
         }
         let tip = match best_block_hash(rpc) {
             Ok(t) => t,
@@ -340,10 +391,15 @@ pub fn run(
                 }
             }
             let started = hooks.now_ms();
+            // counted until it is a work (or dropped)
+            let _reading = Reading::new();
             let t = match template(rpc) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
             };
+            if hooks.on_hold() {
+                continue;
+            }
             let fetched = now;
             let (work, id, clean) = {
                 let new_block = lock().tip != Some(t.prev_hash);
@@ -718,11 +774,16 @@ mod tests {
         jobs: Vec<(u32, bool, u32, u32)>,
         /// coinbase value and transactions per job
         contents: Vec<(u64, usize)>,
+        /// on hold after this many polls
+        hold_at: Option<u32>,
     }
 
     impl Hooks for Fake<'_> {
         fn exit_requested(&mut self) -> bool {
             self.polls == 0
+        }
+        fn on_hold(&mut self) -> bool {
+            self.hold_at.is_some_and(|h| self.polls <= h)
         }
         fn now_ms(&mut self) -> u64 {
             self.now
@@ -777,6 +838,7 @@ mod tests {
             new_block_at: Some(35),
             jobs: vec![],
             contents: vec![],
+            hold_at: None,
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
@@ -805,6 +867,7 @@ mod tests {
             new_block_at: Some(5),
             jobs: vec![],
             contents: vec![],
+            hold_at: None,
         };
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
@@ -846,6 +909,32 @@ mod tests {
     }
 
     #[test]
+    fn on_hold_the_templates_are_dropped() {
+        let node = Mutex::new(Node {
+            tip: 7,
+            submitted: vec![],
+            templates_sent: 0,
+            fail: None,
+            mining_info: false,
+        });
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls: 10,
+            new_block_at: Some(3),
+            jobs: vec![],
+            contents: vec![],
+            hold_at: Some(5),
+        };
+        let s = session();
+        assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
+        // the first template, then nothing: not even on the new block
+        assert_eq!(f.jobs, [(1, true, 8, 0)]);
+        assert_eq!(node.lock().unwrap().templates_sent, 1);
+        assert!(s.lock().unwrap().works.is_empty());
+    }
+
+    #[test]
     fn a_share_becomes_a_block_and_old_jobs_are_known() {
         let node = Mutex::new(Node {
             tip: 7,
@@ -862,6 +951,7 @@ mod tests {
             new_block_at: None,
             jobs: vec![],
             contents: vec![],
+            hold_at: None,
         };
         run(&mut Shared(&node), &mut f, &s, c"t");
         // find a nonce for job 1 as the chips would (regtest target)
@@ -914,6 +1004,7 @@ mod tests {
             new_block_at: None,
             jobs: vec![],
             contents: vec![],
+            hold_at: None,
         };
         assert_eq!(
             run(&mut Shared(&node), &mut f, &session(), c"t"),
