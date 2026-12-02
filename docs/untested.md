@@ -149,3 +149,15 @@ Still to test: an SV2 primary without work (connected from its first job), and t
 ## EMC2101 internal temperature below 0 °C (PR #118)
 
 The internal temperature is read as two's complement (`drivers/emc2101.rs`), so a NerdAxe started below 0 °C no longer reads ~256 °C and trips the overheat shutdown. Host tests only (golden test: only the samples at 0x80 and above change, to negative values); needs a NerdAxe (or Gamma/Gaia before the chain is initialized) started below 0 °C.
+
+## Solo mining against a Bitcoin Core node (getblocktemplate)
+
+Tested by Claude on the Q1373 against a regtest node (2026-12-02): blocks
+with and without transactions (40 segwit transactions, coinbase = subsidy
+plus the exact fees), version rolling, BIP 34 heights with a sign byte, a
+node outage (reconnect every 10 s, the next template right after). Not
+tested:
+- mainnet: a 2–4 MB template through the streaming reader (heap peak,
+  time per template on the ESP32-S3), a real block;
+- testnet/signet;
+- as the fallback pool and in dual mode with a GBT pool as the secondary.
