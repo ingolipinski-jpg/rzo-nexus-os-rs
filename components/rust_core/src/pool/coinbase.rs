@@ -505,10 +505,16 @@ mod tests {
                 crate::pool::gbt::payout_script(addr),
                 "{addr}"
             );
-            assert!(address_to_script_pubkey(addr.as_bytes()).is_some(), "{addr}");
+            assert!(
+                address_to_script_pubkey(addr.as_bytes()).is_some(),
+                "{addr}"
+            );
         }
         // other networks' bech32 stays unknown
-        assert_eq!(address_to_script_pubkey(b"ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9"), None);
+        assert_eq!(
+            address_to_script_pubkey(b"ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9"),
+            None
+        );
     }
 
     #[test]

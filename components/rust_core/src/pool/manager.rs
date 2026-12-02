@@ -861,7 +861,8 @@ impl gbt_client::Hooks for GbtLoop<'_> {
             // the template is for the block after the node's last one
             c.t.block_height
                 .store(work.template.height.saturating_sub(1), Release);
-            c.t.block_seen_s.store((now_us() / 1_000_000) as u32, Release);
+            c.t.block_seen_s
+                .store((now_us() / 1_000_000) as u32, Release);
         }
         let job = work.job(job_id);
         // verified as an SV2 extended job (V2Loop::extended_job())
@@ -1120,7 +1121,14 @@ impl V1Hooks for DispatchCtx<'_> {
 /// on would pay someone else.
 pub(crate) fn verify_config(pool: c_int) -> VerifyConfig {
     let primary = pool == 0;
-    let protocol = config::get_u16(if primary { b"sv2_proto" } else { b"fbsv2_proto" }, 0);
+    let protocol = config::get_u16(
+        if primary {
+            b"sv2_proto"
+        } else {
+            b"fbsv2_proto"
+        },
+        0,
+    );
     if protocol == PROTOCOL_GBT {
         return VerifyConfig {
             mode: 2,
