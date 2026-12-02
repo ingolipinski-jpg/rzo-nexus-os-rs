@@ -313,7 +313,7 @@ pub struct Task {
     /// when the reconnect timer fires next, 0: stopped
     timer_due_us: Mutex<u64>,
     /// GBT: the node's last block (0: none yet) and when it came (seconds
-    /// since boot)
+    /// since boot plus one; 0: not seen, e.g. the block found at boot)
     block_height: AtomicU32,
     block_seen_s: AtomicU32,
 }
@@ -858,11 +858,20 @@ impl gbt_client::Hooks for GbtLoop<'_> {
         let difficulty = difficulty.max(floor.min(u32::MAX as u64) as u32);
         c.m.work_arrived(c.t);
         if clean {
-            // the template is for the block after the node's last one
-            c.t.block_height
-                .store(work.template.height.saturating_sub(1), Release);
-            c.t.block_seen_s
-                .store((now_us() / 1_000_000) as u32, Release);
+            // the template is for the block after the node's last one; its
+            // age is only known for a change seen here (a template has no
+            // time of the last block), and kept for the same block after a
+            // reconnect
+            let height = work.template.height.saturating_sub(1);
+            let before = c.t.block_height.swap(height, AcqRel);
+            if before != height {
+                let seen = if before == 0 {
+                    0
+                } else {
+                    (now_us() / 1_000_000) as u32 + 1
+                };
+                c.t.block_seen_s.store(seen, Release);
+            }
         }
         let job = work.job(job_id);
         // verified as an SV2 extended job (V2Loop::extended_job())
@@ -1716,10 +1725,10 @@ impl Manager {
                 encrypted: cfg[i].is_sv2() || cfg[i].tls,
                 block: self.task(i).and_then(|t| {
                     let h = t.block_height.load(Acquire);
-                    let since = t.block_seen_s.load(Acquire);
-                    let now = (now_us() / 1_000_000) as u32;
-                    (cfg[i].protocol == PROTOCOL_GBT && h > 0)
-                        .then(|| (h, now.saturating_sub(since)))
+                    let seen = t.block_seen_s.load(Acquire);
+                    let now = (now_us() / 1_000_000) as u32 + 1;
+                    let age = (seen > 0).then(|| now.saturating_sub(seen));
+                    (cfg[i].protocol == PROTOCOL_GBT && h > 0).then_some((h, age))
                 }),
             }
         };
