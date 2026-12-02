@@ -387,7 +387,11 @@ impl TemplateHold {
             waited += 100;
         }
         if waited > 0 {
-            log!(Info, TAG, "solo mining templates released after {waited} ms");
+            log!(
+                Info,
+                TAG,
+                "solo mining templates released after {waited} ms"
+            );
         }
         TemplateHold
     }

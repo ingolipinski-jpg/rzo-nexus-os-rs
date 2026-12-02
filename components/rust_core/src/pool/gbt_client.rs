@@ -1,6 +1,7 @@
 //! The "pool" for solo mining against a Bitcoin Core node: JSON-RPC over
-//! HTTP to the node, no Stratum server in between. Every `POLL_MS` the loop
-//! asks for the best block hash (a few bytes); on a new block it hands an
+//! HTTP to the node, no Stratum server in between. The loop waits for a new
+//! block with `waitfornewblock` (or, on older nodes, asks for the best block
+//! hash every `POLL_MS`); on a new block it hands an
 //! empty job to the job pipeline at once, then reads the template (streamed,
 //! `gbt_parse.rs`) and hands it on as an extended job (`gbt.rs`). One
 //! template per block: no refresh for newer transactions, so only one is
@@ -19,8 +20,12 @@ use super::gbt_parse::{self, Parser};
 use crate::log::log;
 use crate::util::ajson;
 
-/// the best block hash is asked this often (ms)
+/// the best block hash is asked this often (ms) when the node has no
+/// `waitfornewblock`
 pub const POLL_MS: u32 = 2000;
+/// a `waitfornewblock` ends after this long (ms) without a block, so a
+/// stop or pause is not kept waiting
+pub const WAIT_MS: u32 = 1000;
 /// the coinbase tag after the height
 pub const TAG: &[u8] = b"/nerd-os-rs/";
 /// the extranonce2 the job task rolls (and the CAN slave ID in its top bits)
@@ -125,23 +130,48 @@ fn call_with(rpc: &mut impl Rpc, body: &[Part]) -> Result<ajson::Json, Fail> {
     Ok(doc.get("result").clone())
 }
 
+/// A block hash from its display-order hex, in internal order.
+fn hash_internal(h: &[u8]) -> Option<[u8; 32]> {
+    let s = core::str::from_utf8(h).ok()?;
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    out.reverse();
+    Some(out)
+}
+
 /// The hash of the node's best block (internal order).
 pub fn best_block_hash(rpc: &mut impl Rpc) -> Result<[u8; 32], Fail> {
     let r = call(rpc, "getbestblockhash", "[]")?;
     r.as_cstr()
-        .and_then(|h| {
-            let mut out = [0u8; 32];
-            let s = core::str::from_utf8(h).ok()?;
-            if s.len() != 64 {
-                return None;
-            }
-            for (i, b) in out.iter_mut().enumerate() {
-                *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-            }
-            out.reverse();
-            Some(out)
-        })
+        .and_then(hash_internal)
         .ok_or(Fail::Answer(gbt_parse::Error::Field("bestblockhash")))
+}
+
+/// `waitfornewblock` (Bitcoin Core 29 and newer): the node answers when its
+/// tip is no longer `current`, at the latest after `timeout_ms` (then with
+/// the same tip). The hash in internal order.
+pub fn wait_for_new_block(
+    rpc: &mut impl Rpc,
+    current: &[u8; 32],
+    timeout_ms: u32,
+) -> Result<[u8; 32], Fail> {
+    let mut display = *current;
+    display.reverse();
+    let hex = crate::util::cutil::to_hex(&display);
+    let r = call(
+        rpc,
+        "waitfornewblock",
+        &format!(r#"[{timeout_ms},"{hex}"]"#),
+    )?;
+    r.get("hash")
+        .as_cstr()
+        .and_then(hash_internal)
+        .ok_or(Fail::Answer(gbt_parse::Error::Field("hash")))
 }
 
 /// A new template, read as it arrives.
@@ -304,6 +334,8 @@ pub fn run(
     tag: &core::ffi::CStr,
 ) -> Option<Fail> {
     let lock = || session.lock().unwrap_or_else(|e| e.into_inner());
+    // the node tells about a new block at once, else it is asked
+    let mut long_poll = true;
     loop {
         if hooks.exit_requested() {
             return None;
@@ -321,9 +353,27 @@ pub fn run(
             hooks.sleep_ms(100);
             continue;
         }
-        let tip = match best_block_hash(rpc) {
-            Ok(t) => t,
-            Err(e) => return Some(e),
+        let known = lock().tip;
+        let tip = match known {
+            Some(k) if long_poll => match wait_for_new_block(rpc, &k, WAIT_MS) {
+                Ok(t) => t,
+                // an older node, or not allowed for the RPC user
+                Err(e @ (Fail::Http(_) | Fail::Answer(gbt_parse::Error::Rpc(_)))) => {
+                    log!(
+                        Warn,
+                        tag,
+                        "GBT: no waitfornewblock ({e:?}; Bitcoin Core 29+, allowed for the RPC user): asking every {} s",
+                        POLL_MS / 1000
+                    );
+                    long_poll = false;
+                    continue;
+                }
+                Err(e) => return Some(e),
+            },
+            _ => match best_block_hash(rpc) {
+                Ok(t) => t,
+                Err(e) => return Some(e),
+            },
         };
         let now = hooks.now_ms();
         // a new block: at once an empty job on it, then the full template
@@ -416,6 +466,9 @@ pub fn run(
                 hooks.now_ms().saturating_sub(started),
                 if clean { " (new block)" } else { "" }
             );
+        }
+        if long_poll {
+            continue;
         }
         // in steps, so a stop or pause is not kept waiting
         let mut slept = 0;
@@ -708,6 +761,9 @@ mod tests {
         fail: Option<Fail>,
         /// answers `getmininginfo` (Bitcoin Core 29+)
         mining_info: bool,
+        /// answers `waitfornewblock`: the waits so far, a new block at
+        /// this wait
+        waits: Option<(u32, u32)>,
     }
 
     fn template_json(tip: u8) -> String {
@@ -743,6 +799,16 @@ mod tests {
                 let hex = body.split("[\"").nth(1).unwrap().split('"').next().unwrap();
                 self.submitted.push(hex.as_bytes().to_vec());
                 r#"{"result":null,"error":null,"id":1}"#.to_string()
+            } else if body.contains("waitfornewblock") && self.waits.is_some() {
+                let (n, at) = self.waits.as_mut().unwrap();
+                *n += 1;
+                if *n == *at {
+                    self.tip += 1;
+                }
+                format!(
+                    r#"{{"result":{{"hash":"{:064x}","height":{}}},"error":null,"id":1}}"#,
+                    self.tip, self.tip
+                )
             } else if body.contains("getmininginfo") && self.mining_info {
                 format!(
                     r#"{{"result":{{"blocks":{},"chain":"regtest","next":{{"height":{},"bits":"207fffff"}}}},"error":null,"id":1}}"#,
@@ -776,7 +842,9 @@ mod tests {
 
     impl Hooks for Fake<'_> {
         fn exit_requested(&mut self) -> bool {
-            self.polls == 0
+            // with waitfornewblock: `polls` counts the waits
+            let waits = self.node.lock().unwrap().waits.map(|w| w.0);
+            self.polls == 0 || waits.is_some_and(|w| w >= self.polls)
         }
         fn on_hold(&mut self) -> bool {
             self.hold_at.is_some_and(|h| self.polls <= h)
@@ -826,6 +894,7 @@ mod tests {
             templates_sent: 0,
             fail: None,
             mining_info: false,
+            waits: None,
         });
         let mut f = Fake {
             node: &node,
@@ -845,6 +914,33 @@ mod tests {
     }
 
     #[test]
+    fn waitfornewblock_instead_of_polling() {
+        let node = Mutex::new(Node {
+            tip: 7,
+            submitted: vec![],
+            templates_sent: 0,
+            fail: None,
+            mining_info: true,
+            waits: Some((0, 4)),
+        });
+        let mut f = Fake {
+            node: &node,
+            now: 0,
+            polls: 10,
+            new_block_at: None,
+            jobs: vec![],
+            contents: vec![],
+            hold_at: None,
+        };
+        let s = session();
+        assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), None);
+        // no sleeping: the node answers on the new block
+        assert_eq!(f.now, 0);
+        assert_eq!(f.jobs, [(1, true, 8, 0), (2, true, 9, 0), (3, false, 9, 0)]);
+        assert_eq!(node.lock().unwrap().templates_sent, 2);
+    }
+
+    #[test]
     fn an_empty_job_first_on_a_new_block() {
         let node = Mutex::new(Node {
             tip: 7,
@@ -852,6 +948,7 @@ mod tests {
             templates_sent: 0,
             fail: None,
             mining_info: true,
+            waits: None,
         });
         let mut f = Fake {
             node: &node,
@@ -909,6 +1006,7 @@ mod tests {
             templates_sent: 0,
             fail: None,
             mining_info: false,
+            waits: None,
         });
         let mut f = Fake {
             node: &node,
@@ -935,6 +1033,7 @@ mod tests {
             templates_sent: 0,
             fail: None,
             mining_info: false,
+            waits: None,
         });
         let s = session();
         let mut f = Fake {
@@ -989,6 +1088,7 @@ mod tests {
             templates_sent: 0,
             fail: Some(Fail::Http(401)),
             mining_info: false,
+            waits: None,
         });
         let mut f = Fake {
             node: &node,
