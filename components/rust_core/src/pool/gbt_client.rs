@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use super::gbt::{Template, Work};
+use super::gbt::{Block, Template, Work};
 use super::gbt_parse::{self, Parser};
 use crate::log::log;
 use crate::util::ajson;
@@ -26,8 +26,9 @@ pub const REFRESH_MS: u64 = 60_000;
 pub const TAG: &[u8] = b"/nerd-os-rs/";
 /// the extranonce2 the job task rolls (and the CAN slave ID in its top bits)
 pub const EXTRANONCE2_LEN: usize = 4;
-/// the templates kept for late shares
-const WORKS_KEPT: usize = 4;
+/// the templates kept for late shares: the current one and the one before
+/// (a mainnet template holds 1–2 MB of transactions)
+const WORKS_KEPT: usize = 2;
 
 /// Why a request failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,12 +42,59 @@ pub enum Fail {
     Answer(gbt_parse::Error),
 }
 
+/// A piece of a request body: as it is, or written as hex.
+#[derive(Clone, Copy)]
+pub enum Part<'a> {
+    Raw(&'a [u8]),
+    Hex(&'a [u8]),
+}
+
+/// The length of the body.
+pub fn body_len(body: &[Part]) -> usize {
+    body.iter()
+        .map(|p| match p {
+            Part::Raw(b) => b.len(),
+            Part::Hex(b) => 2 * b.len(),
+        })
+        .sum()
+}
+
+/// The body in pieces of at most 4 KB, so a block is never held as hex
+/// (3–4 MB); stops at the first `false` from `out`.
+pub fn write_body(body: &[Part], out: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = Vec::with_capacity(4096);
+    for p in body {
+        let (bytes, hex) = match p {
+            Part::Raw(b) => (*b, false),
+            Part::Hex(b) => (*b, true),
+        };
+        for chunk in bytes.chunks(2048) {
+            if buf.len() + 2 * chunk.len() > 4096 {
+                if !out(&buf) {
+                    return false;
+                }
+                buf.clear();
+            }
+            if hex {
+                for b in chunk {
+                    buf.push(HEX[(b >> 4) as usize]);
+                    buf.push(HEX[(b & 15) as usize]);
+                }
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+    }
+    buf.is_empty() || out(&buf)
+}
+
 /// A JSON-RPC POST to the node.
 pub trait Rpc {
     /// Sends `body`; the answer arrives in pieces in `sink`.
     fn post(
         &mut self,
-        body: &[u8],
+        body: &[Part],
         sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
     ) -> Result<(), Fail>;
 }
@@ -55,8 +103,12 @@ pub trait Rpc {
 /// error.
 fn call(rpc: &mut impl Rpc, method: &str, params: &str) -> Result<ajson::Json, Fail> {
     let body = format!(r#"{{"jsonrpc":"1.0","id":1,"method":"{method}","params":{params}}}"#);
+    call_with(rpc, &[Part::Raw(body.as_bytes())])
+}
+
+fn call_with(rpc: &mut impl Rpc, body: &[Part]) -> Result<ajson::Json, Fail> {
     let mut answer = Vec::new();
-    rpc.post(body.as_bytes(), &mut |c| {
+    rpc.post(body, &mut |c| {
         if answer.len() + c.len() > 64 * 1024 {
             return Err(gbt_parse::Error::Syntax("answer too long"));
         }
@@ -98,16 +150,22 @@ pub fn best_block_hash(rpc: &mut impl Rpc) -> Result<[u8; 32], Fail> {
 pub fn template(rpc: &mut impl Rpc) -> Result<Template, Fail> {
     let mut p = Parser::new();
     rpc.post(
-        br#"{"jsonrpc":"1.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}"#,
+        &[Part::Raw(
+            br#"{"jsonrpc":"1.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}"#,
+        )],
         &mut |c| p.feed(c),
     )?;
     p.finish().map_err(Fail::Answer)
 }
 
 /// `submitblock`: None if the node took the block, else its reason.
-pub fn submit_block(rpc: &mut impl Rpc, block: &[u8]) -> Result<Option<String>, Fail> {
-    let hex = crate::util::cutil::to_hex(block);
-    let r = call(rpc, "submitblock", &format!(r#"["{hex}"]"#))?;
+pub fn submit_block(rpc: &mut impl Rpc, block: &Block) -> Result<Option<String>, Fail> {
+    let mut body = vec![Part::Raw(
+        br#"{"jsonrpc":"1.0","id":1,"method":"submitblock","params":[""#,
+    )];
+    body.extend(block.parts().map(Part::Hex));
+    body.push(Part::Raw(br#""]}"#));
+    let r = call_with(rpc, &body)?;
     Ok(r.as_cstr().map(|s| String::from_utf8_lossy(s).into_owned()))
 }
 
@@ -180,6 +238,19 @@ pub fn run(
                     .map_or(true, |t| now.saturating_sub(t) >= REFRESH_MS)
         };
         if due {
+            // room for the new template first: on a new block the old ones
+            // are stale, else the current one stays for late shares
+            {
+                let mut s = lock();
+                let keep = if s.tip == Some(tip) {
+                    WORKS_KEPT - 1
+                } else {
+                    0
+                };
+                while s.works.len() > keep {
+                    s.works.pop_front();
+                }
+            }
             let t = match template(rpc) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
@@ -335,17 +406,17 @@ impl HttpRpc {
 impl Rpc for HttpRpc {
     fn post(
         &mut self,
-        body: &[u8],
+        body: &[Part],
         sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
     ) -> Result<(), Fail> {
         use crate::idf::http_client::{Client, METHOD_POST};
         let c = Client::new(&self.url, METHOD_POST, 30_000).ok_or(Fail::Connect)?;
         c.set_header(c"Authorization", &self.auth);
         c.set_header(c"Content-Type", c"application/json");
-        if c.open(body.len()) != crate::idf::ESP_OK {
+        if c.open(body_len(body)) != crate::idf::ESP_OK {
             return Err(Fail::Connect);
         }
-        if c.write(body) != body.len() as core::ffi::c_int {
+        if !write_body(body, &mut |b| c.write(b) == b.len() as core::ffi::c_int) {
             return Err(Fail::Connect);
         }
         if c.fetch_headers() < 0 {
@@ -398,7 +469,7 @@ impl HttpRpc {
 impl Rpc for HttpRpc {
     fn post(
         &mut self,
-        body: &[u8],
+        body: &[Part],
         sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
     ) -> Result<(), Fail> {
         use std::io::{Read, Write};
@@ -407,10 +478,12 @@ impl Rpc for HttpRpc {
             "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.addr,
             self.auth,
-            body.len()
+            body_len(body)
         );
         s.write_all(head.as_bytes()).map_err(|_| Fail::Connect)?;
-        s.write_all(body).map_err(|_| Fail::Connect)?;
+        if !write_body(body, &mut |b| s.write_all(b).is_ok()) {
+            return Err(Fail::Connect);
+        }
         let mut answer = Vec::new();
         s.read_to_end(&mut answer).map_err(|_| Fail::Read)?;
         let end = answer
@@ -433,6 +506,42 @@ impl Rpc for HttpRpc {
 mod tests {
     use super::*;
 
+    #[test]
+    fn body_in_chunks() {
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i * 7) as u8).collect();
+        let body = [
+            Part::Raw(b"head"),
+            Part::Hex(&big[..3000]),
+            Part::Hex(&[]),
+            Part::Hex(&big[3000..]),
+            Part::Raw(b"tail"),
+        ];
+        let mut out = Vec::new();
+        let mut chunks = 0;
+        assert!(write_body(&body, &mut |b| {
+            assert!(b.len() <= 4096);
+            out.extend_from_slice(b);
+            chunks += 1;
+            true
+        }));
+        let want = [
+            b"head".to_vec(),
+            crate::util::cutil::to_hex(&big).into_bytes(),
+            b"tail".to_vec(),
+        ]
+        .concat();
+        assert_eq!(out, want);
+        assert_eq!(body_len(&body), want.len());
+        assert!(chunks > 4);
+        // a failed write stops it
+        let mut calls = 0;
+        assert!(!write_body(&body, &mut |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 1);
+    }
+
     /// A node: the best block, a template per block, submitblock answers.
     struct Node {
         tip: u8,
@@ -452,13 +561,19 @@ mod tests {
     impl Rpc for Node {
         fn post(
             &mut self,
-            body: &[u8],
+            body: &[Part],
             sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
         ) -> Result<(), Fail> {
             if let Some(f) = self.fail.clone() {
                 return Err(f);
             }
-            let body = String::from_utf8_lossy(body);
+            let mut bytes = Vec::new();
+            assert!(write_body(body, &mut |b| {
+                bytes.extend_from_slice(b);
+                true
+            }));
+            assert_eq!(bytes.len(), body_len(body));
+            let body = String::from_utf8_lossy(&bytes);
             let answer = if body.contains("getbestblockhash") {
                 format!(r#"{{"result":"{:064x}","error":null,"id":1}}"#, self.tip)
             } else if body.contains("getblocktemplate") {
@@ -515,7 +630,7 @@ mod tests {
     impl Rpc for Shared<'_> {
         fn post(
             &mut self,
-            body: &[u8],
+            body: &[Part],
             sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
         ) -> Result<(), Fail> {
             self.0.lock().unwrap().post(body, sink)

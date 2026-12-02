@@ -226,6 +226,8 @@ impl Parser {
             if self.tx_have != 3 {
                 return Err(Error::Field("transaction"));
             }
+            // the hex was decoded into a growing buffer: give back the rest
+            self.tx.data.shrink_to_fit();
             self.tpl.transactions.push(core::mem::take(&mut self.tx));
         }
         self.state = if self.stack.is_empty() {

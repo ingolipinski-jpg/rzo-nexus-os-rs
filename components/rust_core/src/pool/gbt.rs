@@ -295,20 +295,37 @@ pub fn header(t: &Template, merkle_root: &[u8; 32], ntime: u32, nonce: u32) -> [
     h
 }
 
-/// The block for `submitblock`: header, the coinbase (with witness when the
-/// template commits to one) and the template's transactions.
-pub fn block(t: &Template, header: &[u8; 80], coinbase: &Coinbase, extranonce: &[u8]) -> Vec<u8> {
-    let mut b = header.to_vec();
-    varint(1 + t.transactions.len() as u64, &mut b);
-    if t.witness_commitment.is_some() {
-        b.extend(coinbase.tx_with_witness(extranonce));
-    } else {
-        b.extend(coinbase.tx(extranonce));
+/// The block for `submitblock` in pieces: the header, the transaction
+/// count and the coinbase (with witness when the template commits to one),
+/// then the template's transactions as they are (not copied: a mainnet
+/// block is 1–2 MB).
+pub struct Block<'a> {
+    pub head: Vec<u8>,
+    pub transactions: &'a [Tx],
+}
+
+impl<'a> Block<'a> {
+    pub fn new(t: &'a Template, header: &[u8; 80], coinbase: &Coinbase, extranonce: &[u8]) -> Self {
+        let mut head = header.to_vec();
+        varint(1 + t.transactions.len() as u64, &mut head);
+        if t.witness_commitment.is_some() {
+            head.extend(coinbase.tx_with_witness(extranonce));
+        } else {
+            head.extend(coinbase.tx(extranonce));
+        }
+        Self {
+            head,
+            transactions: &t.transactions,
+        }
     }
-    for tx in &t.transactions {
-        b.extend(&tx.data);
+
+    pub fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        core::iter::once(&self.head[..]).chain(self.transactions.iter().map(|t| &t.data[..]))
     }
-    b
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.parts().collect::<Vec<_>>().concat()
+    }
 }
 
 /// The bytes of extranonce1 plus extranonce2 for a share: `extranonce1`
@@ -385,18 +402,18 @@ impl Work {
         ntime: u32,
         nonce: u32,
         version: u32,
-    ) -> Option<([u8; 32], Option<Vec<u8>>)> {
+    ) -> Option<([u8; 32], Option<Block<'_>>)> {
         let en = extranonce(&self.extranonce1, extranonce2_hex)?;
         if en.len() != self.coinbase.extranonce_len {
             return None;
         }
         let root = crate::mining::merkle_root(&self.coinbase.tx(&en), &self.branches);
-        let mut t = self.template.clone();
-        t.version = version;
-        let h = header(&t, &root, ntime, nonce);
+        let t = &self.template;
+        let mut h = header(t, &root, ntime, nonce);
+        h[0..4].copy_from_slice(&version.to_le_bytes());
         let hash = sha256d(&h);
         let block =
-            meets_target(&hash, &target(t.bits)).then(|| block(&t, &h, &self.coinbase, &en));
+            meets_target(&hash, &target(t.bits)).then(|| Block::new(t, &h, &self.coinbase, &en));
         Some((hash, block))
     }
 }

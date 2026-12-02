@@ -154,7 +154,7 @@ fn main() {
         let (hash, block) = work
             .solve(en2_hex.as_bytes(), job.ntime, nonce, t.version)
             .expect("solve");
-        let block = block.expect("meets the target");
+        let block = block.expect("meets the target").to_vec();
         let h: [u8; 80] = block[..80].try_into().unwrap();
         assert_eq!(sha256d(&h), hash);
         let res = rpc.call("submitblock", &format!(r#"["{}"]"#, hex(&block)));
