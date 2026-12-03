@@ -30,6 +30,7 @@ const OP_DUP: u8 = 0x76;
 const OP_EQUAL: u8 = 0x87;
 const OP_EQUALVERIFY: u8 = 0x88;
 const OP_HASH160: u8 = 0xa9;
+const OP_HASH256: u8 = 0xaa;
 const OP_CHECKSIG: u8 = 0xac;
 
 /// `esp_err_t`
@@ -147,8 +148,9 @@ fn decode_varint(data: &[u8], offset: &mut usize) -> u64 {
 }
 
 /// The scriptPubKey a mainnet address pays to (P2PKH, P2SH, P2WPKH, P2WSH,
-/// P2TR). Coinbase outputs are matched against these raw bytes, which is
-/// case-correct for Base58 addresses, unlike comparing address strings.
+/// P2TR, and the Bitcoin Cash CashAddr forms). Coinbase outputs are matched
+/// against these raw bytes, which is case-correct for Base58 addresses,
+/// unlike comparing address strings.
 ///
 /// Like the C version, the Base58Check checksum is not verified.
 fn address_to_script_pubkey(addr: &[u8]) -> Option<Vec<u8>> {
@@ -172,6 +174,10 @@ fn address_to_script_pubkey(addr: &[u8]) -> Option<Vec<u8>> {
         return Some([&prefix[..], &program].concat());
     }
 
+    if let Some(spk) = cashaddr_to_script_pubkey(addr) {
+        return Some(spk);
+    }
+
     // Base58Check: [version][hash160(20)][checksum(4)]
     let raw = bs58::decode(addr)
         .into_vec()
@@ -190,6 +196,94 @@ fn address_to_script_pubkey(addr: &[u8]) -> Option<Vec<u8>> {
         0x05 => Some([&[OP_HASH160, OP_PUSHDATA_20][..], hash160, &[OP_EQUAL]].concat()),
         _ => None,
     }
+}
+
+/// The scriptPubKey a mainnet Bitcoin Cash CashAddr address pays to:
+/// P2PKH, P2SH with a 20-byte hash, or P2SH32 (`OP_HASH256 <32> OP_EQUAL`).
+/// The `bitcoincash:` prefix may be left out. Other types (the CashTokens
+/// forms) and other prefixes give `None`.
+fn cashaddr_to_script_pubkey(addr: &[u8]) -> Option<Vec<u8>> {
+    const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const PREFIX: &[u8] = b"bitcoincash";
+
+    // all lower or all upper case
+    if addr.iter().any(u8::is_ascii_lowercase) && addr.iter().any(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let addr = addr.to_ascii_lowercase();
+    let payload = match addr.iter().position(|&c| c == b':') {
+        Some(i) if &addr[..i] == PREFIX => &addr[i + 1..],
+        Some(_) => return None,
+        None => &addr[..],
+    };
+    let values = payload
+        .iter()
+        .map(|c| CHARSET.iter().position(|x| x == c).map(|i| i as u8))
+        .collect::<Option<Vec<u8>>>()?;
+    // version byte, a 20-byte hash and the 8 checksum characters at least
+    if values.len() < 42 {
+        return None;
+    }
+    let checked = PREFIX
+        .iter()
+        .map(|c| c & 0x1f)
+        .chain([0])
+        .chain(values.iter().copied());
+    if cashaddr_polymod(checked) != 0 {
+        return None;
+    }
+
+    // 5-bit groups to bytes; the padding must be zero and under 5 bits
+    let mut data = Vec::with_capacity(65);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &v in &values[..values.len() - 8] {
+        acc = ((acc << 5) | u32::from(v)) & 0xfff;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            data.push((acc >> bits) as u8);
+        }
+    }
+    if bits >= 5 || acc & ((1 << bits) - 1) != 0 {
+        return None;
+    }
+
+    let (&version, hash) = data.split_first()?;
+    match (version, hash.len()) {
+        (0x00, 20) => Some(
+            [
+                &[OP_DUP, OP_HASH160, OP_PUSHDATA_20][..],
+                hash,
+                &[OP_EQUALVERIFY, OP_CHECKSIG],
+            ]
+            .concat(),
+        ),
+        (0x08, 20) => Some([&[OP_HASH160, OP_PUSHDATA_20][..], hash, &[OP_EQUAL]].concat()),
+        (0x0b, 32) => Some([&[OP_HASH256, OP_PUSHDATA_32][..], hash, &[OP_EQUAL]].concat()),
+        _ => None,
+    }
+}
+
+/// The CashAddr checksum (a BCH code over GF(2^5)); 0 for a valid address.
+fn cashaddr_polymod(values: impl Iterator<Item = u8>) -> u64 {
+    const GENERATOR: [u64; 5] = [
+        0x98_f2bc_8e61,
+        0x79_b76d_99e2,
+        0xf3_3e5f_b3c4,
+        0xae_2eab_e2a8,
+        0x1e_4f43_e470,
+    ];
+    let mut c = 1u64;
+    for d in values {
+        let c0 = c >> 35;
+        c = ((c & 0x07_ffff_ffff) << 5) ^ u64::from(d);
+        for (i, g) in GENERATOR.iter().enumerate() {
+            if (c0 >> i) & 1 != 0 {
+                c ^= g;
+            }
+        }
+    }
+    c ^ 1
 }
 
 /// Decodes the coinbase of a `mining.notify` into `result`.
@@ -508,6 +602,75 @@ mod tests {
         ] {
             assert_eq!(address_to_script_pubkey(addr.as_bytes()), None, "{addr}");
         }
+    }
+
+    #[test]
+    fn cashaddr_addresses_to_script_pubkey() {
+        // the CashAddr spec vector and the genesis address hash
+        for (addr, spk) in [
+            (
+                "bitcoincash:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekg2",
+                "76a914f5bf48b397dae70be82b3cca4793f8eb2b6cdac988ac",
+            ),
+            (
+                "qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekg2",
+                "76a914f5bf48b397dae70be82b3cca4793f8eb2b6cdac988ac",
+            ),
+            (
+                "BITCOINCASH:QP3WJPA3TJLJ042Z2WV7HAHSLDGWHWY0RQ9SYWJPYY",
+                "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac",
+            ),
+            (
+                "bitcoincash:pp3wjpa3tjlj042z2wv7hahsldgwhwy0rqj4ep4zle",
+                "a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1887",
+            ),
+            (
+                "bitcoincash:pvqqzqsrqszsvpcgpy9qkrqdpc83qygjzv2p29shrqv35xcur50p7h2c7ctj5",
+                "aa20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f87",
+            ),
+        ] {
+            assert_eq!(
+                address_to_script_pubkey(addr.as_bytes()),
+                Some(unhex(spk)),
+                "{addr}"
+            );
+        }
+
+        // testnet prefix, token-aware type, mixed case, bad checksum
+        for addr in [
+            "bchtest:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eyvwc0uz5t",
+            "bitcoincash:zp3wjpa3tjlj042z2wv7hahsldgwhwy0rqz6hsu8mh",
+            "bitcoincash:qP3wjpa3tjlj042z2wv7hahsldgwhwy0rq9sywjpyy",
+            "bitcoincash:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekg3",
+        ] {
+            assert_eq!(address_to_script_pubkey(addr.as_bytes()), None, "{addr}");
+        }
+    }
+
+    #[test]
+    fn sums_the_outputs_paying_a_cashaddr_user() {
+        // a coinbase that pays every miner, as P2Pool on Bitcoin Cash does
+        let mut cb = Coinbase::new(930_000, b"/P2Pool/");
+        cb.outputs = vec![
+            (
+                200_000,
+                unhex("76a914f5bf48b397dae70be82b3cca4793f8eb2b6cdac988ac"),
+            ),
+            (
+                150_000,
+                unhex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac"),
+            ),
+            (
+                50_000,
+                unhex("76a914f5bf48b397dae70be82b3cca4793f8eb2b6cdac988ac"),
+            ),
+        ];
+        let (r, res) = cb.process(Some(
+            "bitcoincash:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekg2",
+        ));
+        assert_eq!(r, Ok(()));
+        assert_eq!(res.total_value_satoshis, 400_000);
+        assert_eq!(res.user_value_satoshis, 250_000);
     }
 
     #[test]
