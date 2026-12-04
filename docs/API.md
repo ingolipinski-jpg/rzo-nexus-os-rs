@@ -63,6 +63,25 @@ Device info, network status and memory. Used by the System page (polled every 5s
 
 ---
 
+### WiFi
+
+#### `GET /api/v2/wifi/scan`
+
+Scans for WiFi networks. Only available while the access point is active (the station is disconnected during the scan); otherwise it answers `403` with `WiFi scan only available while AP is active`. A failed scan answers `500` with `WiFi scan failed`.
+
+```json
+{
+  "networks": [
+    { "ssid": "MyWiFi", "rssi": -55, "authmode": 3 },
+    { "ssid": "Guest", "rssi": -71, "authmode": 0 }
+  ]
+}
+```
+
+`authmode` is the ESP-IDF `wifi_auth_mode_t` value of the network (`0` is an open network).
+
+---
+
 ### Dashboard
 
 #### `GET /api/v2/dashboard`
@@ -630,6 +649,7 @@ These endpoints remain on v1 for backwards compatibility (Swarm discovery across
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/system/info` | Full system info (used by Swarm page for remote device discovery) |
+| `GET` | `/api/system/asic` | ASIC and board limits and presets, see below |
 | `PATCH` | `/api/system` | Update system settings |
 | `POST` | `/api/system/restart` | Restart device (no OTP) |
 | `POST` | `/api/system/shutdown` | Shutdown device (no OTP) |
@@ -641,6 +661,30 @@ These endpoints remain on v1 for backwards compatibility (Swarm discovery across
 | `POST` | `/api/system/OTAWWW` | Upload web UI binary |
 | `POST` | `/api/system/OTA/github` | One-click GitHub OTA update |
 | `GET` | `/api/system/OTA/github` | Get GitHub OTA update status |
+
+#### `GET /api/system/asic`
+
+The ASIC model and the frequency and voltage limits and presets of the board. Frequencies are in MHz and voltages in mV.
+
+```json
+{
+  "ASICModel": "BM1370",
+  "deviceModel": "NerdQAxe++",
+  "asicCount": 4,
+  "defaultFrequency": 600,
+  "defaultVoltage": 1150,
+  "absMaxFrequency": 800,
+  "absMinVoltage": 1050,
+  "absMaxVoltage": 1400,
+  "ecoFrequency": 0,
+  "ecoVoltage": 0,
+  "swarmColor": "#e700d8",
+  "frequencyOptions": [500, 515, 525, 550, 575, 590, 600],
+  "voltageOptions": [1120, 1130, 1140, 1150, 1160, 1170, 1180, 1190, 1200]
+}
+```
+
+The values are those of the NerdQAxe++ profile; other boards have their own.
 
 #### `POST /api/system/pause`
 #### `POST /api/system/resume`
