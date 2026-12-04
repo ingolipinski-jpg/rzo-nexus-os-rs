@@ -37,8 +37,9 @@ use crate::pool::block;
 use crate::pool::coinbase_verify as cb;
 use crate::pool::coinbase_verify::{Outcome, VerifyConfig};
 use crate::pool::dispatch::{self as dispatch, V1Hooks, V2Hooks};
+use crate::pool::gbt_client::{self, Session as GbtSession};
 use crate::pool::stats;
-use crate::pool::stratum_config::PoolConfig;
+use crate::pool::stratum_config::{PoolConfig, PROTOCOL_GBT, PROTOCOL_V2};
 use crate::pool::stratum_task::Family;
 use crate::pool::stratum_transport::{Kind, Transport};
 use crate::pool::stratum_v1::connection::{self as v1, Io, Transfer};
@@ -228,12 +229,27 @@ enum Proto {
         /// (no 64-bit atomics on the ESP32-S3)
         last_submit_us: Mutex<u64>,
     },
+    /// solo mining against a Bitcoin Core node (`gbt_client.rs`)
+    Gbt {
+        /// not used (HTTP requests instead), for the shared transport calls
+        tcp: Transport,
+        session: Box<Mutex<GbtSession>>,
+        /// the node's address and port of the current connection
+        node: Mutex<(String, u16)>,
+    },
 }
 
 impl Proto {
-    /// A new transport and session for v2 (`sv2`) or v1.
-    fn new(sv2: bool) -> Self {
-        if sv2 {
+    /// A new transport and session for `protocol` (`PoolConfig::protocol`).
+    fn new(protocol: u16) -> Self {
+        if protocol == PROTOCOL_GBT {
+            return Proto::Gbt {
+                tcp: Transport::new(Kind::Tcp),
+                session: Box::new(Mutex::new(GbtSession::new(Vec::new(), Vec::new()))),
+                node: Mutex::new((String::new(), 0)),
+            };
+        }
+        if protocol == PROTOCOL_V2 {
             Proto::V2 {
                 noise: Transport::new(Kind::Noise),
                 session: Box::new(Mutex::new(V2Session::new(true))),
@@ -249,8 +265,12 @@ impl Proto {
         }
     }
 
-    fn is_v2(&self) -> bool {
-        matches!(self, Proto::V2 { .. })
+    fn protocol(&self) -> u16 {
+        match self {
+            Proto::V1 { .. } => 0,
+            Proto::V2 { .. } => PROTOCOL_V2,
+            Proto::Gbt { .. } => PROTOCOL_GBT,
+        }
     }
 
     /// The transport of the connection (`tls`: v1 over TLS).
@@ -264,6 +284,7 @@ impl Proto {
                 }
             }
             Proto::V2 { noise, .. } => noise,
+            Proto::Gbt { tcp, .. } => tcp,
         }
     }
 }
@@ -291,11 +312,15 @@ pub struct Task {
     resolved_ip: Mutex<String>,
     /// when the reconnect timer fires next, 0: stopped
     timer_due_us: Mutex<u64>,
+    /// GBT: the node's last block (0: none yet) and when it came (seconds
+    /// since boot plus one; 0: not seen, e.g. the block found at boot)
+    block_height: AtomicU32,
+    block_seen_s: AtomicU32,
 }
 
 impl Task {
     fn new(pool: usize, config: PoolConfig) -> Self {
-        let proto = Mutex::new(Arc::new(Proto::new(config.is_sv2())));
+        let proto = Mutex::new(Arc::new(Proto::new(config.protocol)));
         Task {
             pool,
             tag: if pool == 0 {
@@ -316,6 +341,8 @@ impl Task {
             stack_low: AtomicU32::new(0),
             resolved_ip: Mutex::new(String::new()),
             timer_due_us: Mutex::new(0),
+            block_height: AtomicU32::new(0),
+            block_seen_s: AtomicU32::new(0),
         }
     }
 
@@ -330,19 +357,23 @@ impl Task {
 
     /// Replaces transport and session when the configured protocol is not
     /// the current one (between connections, from the stratum task).
-    fn switch_protocol(&self, sv2: bool) -> Arc<Proto> {
+    fn switch_protocol(&self, protocol: u16) -> Arc<Proto> {
         let mut cur = lock(&self.proto);
-        if cur.is_v2() != sv2 {
+        if cur.protocol() != protocol {
             log!(
                 Info,
                 self.tag,
-                "protocol changed to Stratum {}",
-                if sv2 { "v2" } else { "v1" }
+                "protocol changed to {}",
+                match protocol {
+                    PROTOCOL_V2 => "Stratum v2",
+                    PROTOCOL_GBT => "Bitcoin Core (getblocktemplate)",
+                    _ => "Stratum v1",
+                }
             );
             // the jobs of the old protocol's session are void
             crate::mining::jobs::invalidate(self.pool as c_int);
             self.valid_notify.store(false, Release);
-            *cur = Arc::new(Proto::new(sv2));
+            *cur = Arc::new(Proto::new(protocol));
         }
         cur.clone()
     }
@@ -486,6 +517,38 @@ impl Task {
                     )
                 });
             }
+            Proto::Gbt { session, node, .. } => {
+                let (ip, port) = lock(node).clone();
+                let password = lock(&self.config).password.clone();
+                let Some(mut rpc) = gbt_client::HttpRpc::new(&ip, port, password.to_bytes()) else {
+                    return;
+                };
+                use gbt_client::Submitted;
+                match gbt_client::submit(
+                    &mut rpc,
+                    session,
+                    job_id.to_bytes(),
+                    extranonce2.to_bytes(),
+                    ntime,
+                    nonce,
+                    version_rolled,
+                ) {
+                    Ok(Submitted::NoBlock) => {}
+                    Ok(Submitted::Accepted(hash)) => {
+                        log!(Warn, self.tag, "GBT: block {hash} accepted by the node")
+                    }
+                    Ok(Submitted::Rejected(reason)) => {
+                        log!(Error, self.tag, "GBT: block rejected by the node: {reason}")
+                    }
+                    Ok(Submitted::Unknown) => log!(
+                        Warn,
+                        self.tag,
+                        "GBT: share for job {} not known any more",
+                        job_id.to_string_lossy()
+                    ),
+                    Err(e) => log!(Error, self.tag, "GBT: submitblock failed: {e:?}"),
+                }
+            }
             Proto::V2 {
                 noise,
                 session,
@@ -565,7 +628,7 @@ impl crate::pool::stratum_task::Hooks for Ctx {
         // a consistent copy of the config (it may be changed in the UI)
         let c = self.m.lock()[self.t.pool].clone();
         let r = (c.host.to_string_lossy().into_owned(), c.port as u16);
-        self.proto = self.t.switch_protocol(c.is_sv2());
+        self.proto = self.t.switch_protocol(c.protocol);
         *lock(&self.t.config) = c;
         r
     }
@@ -603,6 +666,11 @@ impl crate::pool::stratum_task::Hooks for Ctx {
         match &*self.proto {
             Proto::V1 { .. } => t.tls.store(lock(&t.config).tls, Release),
             Proto::V2 { noise, .. } => t.configure_noise(noise),
+            // HTTP requests per call: only the address is kept
+            Proto::Gbt { node, .. } => {
+                *lock(node) = (ip.to_string(), port);
+                return true;
+            }
         }
         let (Ok(h), Ok(i)) = (CString::new(host), CString::new(ip)) else {
             return false;
@@ -630,6 +698,7 @@ impl crate::pool::stratum_task::Hooks for Ctx {
                 *lock(last_submit_us) = 0;
                 self.v2_loop(session)
             }
+            Proto::Gbt { session, node, .. } => self.gbt_loop(session, node),
         }
     }
     fn count_pool_error(&mut self) {
@@ -712,6 +781,126 @@ impl Ctx {
             &setup,
             session,
         );
+    }
+
+    /// Solo mining against a Bitcoin Core node: the payout from the user,
+    /// the RPC credentials from the password, extranonce1 from the MAC.
+    fn gbt_loop(&self, session: &Mutex<GbtSession>, node: &Mutex<(String, u16)>) {
+        let t = self.t;
+        let (user, password) = {
+            let c = lock(&t.config);
+            (c.user.clone(), c.password.clone())
+        };
+        let address = gbt_client::payout_address(&user.to_string_lossy()).to_string();
+        let Some(payout) = crate::pool::gbt::payout_script(&address) else {
+            log!(Error, t.tag, "GBT: not a payout address: '{address}'");
+            return;
+        };
+        *lock(session) = GbtSession::new(payout, gbt_extranonce1(t.pool));
+        let (ip, port) = lock(node).clone();
+        let Some(mut rpc) = gbt_client::HttpRpc::new(&ip, port, password.to_bytes()) else {
+            return;
+        };
+        log!(Info, t.tag, "GBT: solo mining to {address} via {ip}:{port}");
+        let mut hooks = GbtLoop { c: self };
+        if let Some(e) = gbt_client::run(&mut rpc, &mut hooks, session, t.tag) {
+            log!(Error, t.tag, "GBT: {e:?}");
+        }
+    }
+}
+
+/// extranonce1 of a GBT connection: the last three bytes of the MAC and
+/// the pool, so miners mining to the same address (or both pools of one
+/// miner) never hash the same coinbase.
+fn gbt_extranonce1(pool: usize) -> Vec<u8> {
+    let mac = crate::net::network::mac_addr().to_string_lossy();
+    let mut out: Vec<u8> = mac
+        .split(':')
+        .filter_map(|b| u8::from_str_radix(b, 16).ok())
+        .collect();
+    let n = out.len();
+    out.drain(..n.saturating_sub(3));
+    out.push(pool as u8);
+    out
+}
+
+/// The GBT loop's side of the pool manager.
+struct GbtLoop<'a> {
+    c: &'a Ctx,
+}
+
+impl gbt_client::Hooks for GbtLoop<'_> {
+    fn exit_requested(&mut self) -> bool {
+        let t = self.c.t;
+        t.stop.load(Acquire)
+            || t.reconnect.load(Acquire)
+            || crate::power::mgmt::is_shutdown()
+            || crate::mining::pause::pools_paused()
+    }
+    fn on_hold(&mut self) -> bool {
+        gbt_client::on_hold()
+    }
+    fn node_answered(&mut self) {
+        self.c.m.stats.with(|s| s.node_answered(now_us()));
+    }
+    fn now_ms(&mut self) -> u64 {
+        now_us() / 1000
+    }
+    fn sleep_ms(&mut self, ms: u32) {
+        delay_ms(ms)
+    }
+    fn job(&mut self, work: &crate::pool::gbt::Work, job_id: u32, clean: bool, difficulty: u32) {
+        let c = self.c;
+        let pool = c.t.pool;
+        // the suggested difficulty as the floor: on regtest/testnet almost
+        // every share would be a block, one submitblock each
+        let floor = config::get_u64(b"stratumdiff", k::STRATUM_DIFFICULTY as u64);
+        let difficulty = difficulty.max(floor.min(u32::MAX as u64) as u32);
+        c.m.work_arrived(c.t);
+        if clean {
+            // the template is for the block after the node's last one; its
+            // age is only known for a change seen here (a template has no
+            // time of the last block), and kept for the same block after a
+            // reconnect
+            let height = work.template.height.saturating_sub(1);
+            let before = c.t.block_height.swap(height, AcqRel);
+            if before != height {
+                let seen = if before == 0 {
+                    0
+                } else {
+                    (now_us() / 1_000_000) as u32 + 1
+                };
+                c.t.block_seen_s.store(seen, Release);
+            }
+        }
+        let job = work.job(job_id);
+        // verified as an SV2 extended job (V2Loop::extended_job())
+        let mut c1 = crate::util::cutil::to_hex(&job.coinbase_prefix);
+        c1 += &crate::util::cutil::to_hex(&job.extranonce_prefix);
+        let c2 = crate::util::cutil::to_hex(&job.coinbase_suffix);
+        if let (Ok(c1), Ok(c2)) = (CString::new(c1), CString::new(c2)) {
+            c.m.process_coinbase_v2(
+                pool,
+                &c1,
+                &c2,
+                job.version,
+                job.nbits,
+                gbt_client::EXTRANONCE2_LEN as i32,
+            );
+        }
+        c.m.stats.with(|s| {
+            s.set_network_difficulty(pool as i32, work.template.bits);
+            s.set_pool_difficulty(pool as i32, difficulty);
+        });
+        crate::mining::jobs::sv2_extended(
+            pool as c_int,
+            job,
+            clean,
+            gbt_client::EXTRANONCE2_LEN as u8,
+            SV2_VERSION_MASK,
+            difficulty,
+        );
+        c.t.valid_notify.store(true, Release);
     }
 }
 
@@ -935,9 +1124,27 @@ impl V1Hooks for DispatchCtx<'_> {
     }
 }
 
-/// The verification settings of a pool.
-fn verify_config(pool: c_int) -> VerifyConfig {
+/// The verification settings of a pool. Solo mining (GBT) is always
+/// verified, strictly and enforced: the miner builds the coinbase itself, so
+/// anything but the whole value to the user's address is a bug, and mining
+/// on would pay someone else.
+pub(crate) fn verify_config(pool: c_int) -> VerifyConfig {
     let primary = pool == 0;
+    let protocol = config::get_u16(
+        if primary {
+            b"sv2_proto"
+        } else {
+            b"fbsv2_proto"
+        },
+        0,
+    );
+    if protocol == PROTOCOL_GBT {
+        return VerifyConfig {
+            mode: 2,
+            max_fee: 0,
+            force: true,
+        };
+    }
     VerifyConfig {
         mode: config::get_u16(
             if primary {
@@ -1516,6 +1723,13 @@ impl Manager {
                     .map(CStr::to_owned),
                 protocol: cfg[i].protocol as c_int,
                 encrypted: cfg[i].is_sv2() || cfg[i].tls,
+                block: self.task(i).and_then(|t| {
+                    let h = t.block_height.load(Acquire);
+                    let seen = t.block_seen_s.load(Acquire);
+                    let now = (now_us() / 1_000_000) as u32 + 1;
+                    let age = (seen > 0).then(|| now.saturating_sub(seen));
+                    (cfg[i].protocol == PROTOCOL_GBT && h > 0).then_some((h, age))
+                }),
             }
         };
         let fallback = !self.is_dual();
@@ -1832,17 +2046,18 @@ mod tests {
         let _j = crate::mining::jobs::test_support::fresh();
         let t = Task::new(1, PoolConfig::load(1));
         let v1 = t.proto();
-        assert!(!v1.is_v2());
+        assert_eq!(v1.protocol(), 0);
         // unchanged: the same transport and session
-        assert!(Arc::ptr_eq(&t.switch_protocol(false), &v1));
+        assert!(Arc::ptr_eq(&t.switch_protocol(0), &v1));
         // v2: a new one; a submit holding the old one keeps it alive
-        let v2 = t.switch_protocol(true);
-        assert!(v2.is_v2() && Arc::ptr_eq(&t.proto(), &v2));
-        assert!(!v1.is_v2());
+        let v2 = t.switch_protocol(PROTOCOL_V2);
+        assert!(v2.protocol() == PROTOCOL_V2 && Arc::ptr_eq(&t.proto(), &v2));
+        assert_eq!(v1.protocol(), 0);
         drop(v1);
-        // and back
-        assert!(!t.switch_protocol(false).is_v2());
-        assert!(!t.proto().is_v2());
+        // GBT, and back
+        assert_eq!(t.switch_protocol(PROTOCOL_GBT).protocol(), PROTOCOL_GBT);
+        assert_eq!(t.switch_protocol(0).protocol(), 0);
+        assert_eq!(t.proto().protocol(), 0);
     }
 
     #[test]

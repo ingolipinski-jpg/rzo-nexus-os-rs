@@ -149,3 +149,29 @@ Still to test: an SV2 primary without work (connected from its first job), and t
 ## EMC2101 internal temperature below 0 °C (PR #118)
 
 The internal temperature is read as two's complement (`drivers/emc2101.rs`), so a NerdAxe started below 0 °C no longer reads ~256 °C and trips the overheat shutdown. Host tests only (golden test: only the samples at 0x80 and above change, to negative values); needs a NerdAxe (or Gamma/Gaia before the chain is initialized) started below 0 °C.
+
+## Solo mining against a Bitcoin Core node (getblocktemplate)
+
+Tested by Claude on the Q1373 (2026-12-02):
+- regtest (Bitcoin Core 25.1 and 31.0): blocks with and without
+  transactions (coinbase = subsidy plus the exact fees), version rolling,
+  BIP 34 heights, a node outage, the empty job on a new block (31.0) and
+  the fallback without `getmininginfo` (25.1);
+- mainnet (31.0, pruned): templates of 3.8–4.0 MB with 2400–6000
+  transactions, 12–14 s each on the device (~9–10 s network with the
+  default 5760-byte TCP window, ~2.5 s parsing), free heap at least
+  2.6 MB with two templates (now one: no refresh); a 3.3 MB block streamed to `submitblock`
+  (sent from the PC without proof of work: the node decoded it and
+  answered `high-hash`).
+
+- a maximally full block on regtest (31.0): 7.66 MB template with 1131
+  transactions of large witnesses, read in 20 s; the miner found the
+  block (3,670,366 bytes, weight 3,990,013, coinbase = subsidy plus the
+  exact fees) and the node accepted it; free heap at least 3.07 MB.
+
+Not tested:
+- a real mainnet block (the same code path as the full regtest block);
+- testnet/signet;
+- GBT as the fallback pool and as the secondary in dual mode;
+- a node that answers but has no new block for 2 h (`STALE_MS`: the
+  connection ends, reconnect or failover; host tests only).

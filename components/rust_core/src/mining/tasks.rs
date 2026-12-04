@@ -290,6 +290,14 @@ impl ResultTask {
         // only nonces >= the ASIC maximum (or the pool difficulty, which can
         // be lower in dual pool mode) are logged
         if diff >= max || diff >= j.pool_diff as f64 {
+            // solo mining: the network difficulty, capped to u32 in the
+            // job; shown from the job's bits instead
+            let pool_diff = if j.pool_diff == u32::MAX {
+                let network = crate::pool::coinbase::network_difficulty(j.target);
+                crate::util::suffix::suffix_string(network as u64, 3)
+            } else {
+                j.pool_diff.to_string()
+            };
             log!(
                 Info,
                 TAG,
@@ -300,7 +308,7 @@ impl ResultTask {
                 r.nonce,
                 extranonce2.to_string_lossy(),
                 fixed(diff, 1),
-                j.pool_diff,
+                pool_diff,
                 env.best_session_diff()
             );
         }

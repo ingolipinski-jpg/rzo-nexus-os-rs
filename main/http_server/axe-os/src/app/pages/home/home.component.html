@@ -339,19 +339,24 @@
 
                         <!-- RIGHT: Shares + Rejected -->
                         <div class="pool-tile-metricbar__right">
-                          <div class="pool-tile-metricbar__shares">
+                          <!-- solo mining (GBT): the node's last block and how long ago -->
+                          <div class="pool-tile-metricbar__shares" *ngIf="pool?.activeProtocol === 2 && pool?.blockHeight">
+                            <div class="pool-tile-metricbar__shares-label">{{ blockAge(pool.blockAge) }}</div>
+                            <div class="pool-tile-metricbar__shares-value">{{ pool.blockHeight | number: '1.0-0' }}</div>
+                          </div>
+                          <div class="pool-tile-metricbar__shares" *ngIf="pool?.activeProtocol !== 2">
                             <div class="pool-tile-metricbar__shares-label">{{ 'HOME.SHARES' | translate }}</div>
                             <div class="pool-tile-metricbar__shares-value">{{ (pool.accepted ?? 0) | number: '1.0-0' }}</div>
                           </div>
 
-                          <div class="pool-tile-metricbar__rejected">
+                          <div class="pool-tile-metricbar__rejected" *ngIf="pool?.activeProtocol !== 2">
                             {{ rejectRate(idx) | number: '1.2-2' }}
                             %&nbsp;/&nbsp;{{ (pool.rejected ?? 0) | number: '1.0-0' }}
                             &nbsp;{{ 'HOME.REJECTED' | translate }}
                           </div>
 
                           <div class="pool-tile-metricbar__rejected">
-                            <span class="pool-tile-info__value">{{ (poolDiff(pool)) | number: '1.0-0' }}</span>
+                            <span class="pool-tile-info__value">{{ pool?.activeProtocol === 2 ? (pool?.networkDifficulty | humanReadable) : (poolDiff(pool) | number: '1.0-0') }}</span>
                             <span class="pool-tile-info__label">&nbsp;{{ 'POOL_INFO.DIFF' | translate }}</span>
                           </div>
                         </div>
@@ -380,9 +385,9 @@
                   <div class="pool-tile-details">
                     <div class="pool-tile-details__header">
                       <div class="pool-tile-details__header-left">
-                        <a [href]="getQuickLink(pool?.host, pool?.user)" target="_blank">
+                        <a [href]="pool?.activeProtocol === 2 ? null : getQuickLink(pool?.host, pool?.user)" target="_blank">
                           <img
-                            [src]="poolIconUrl(pool?.host)"
+                            [src]="poolIcon(pool)"
                             class="pool-header__icon"
                             alt="Pool icon"
                             (error)="onPoolIconError($event, pool?.host)"
@@ -397,9 +402,9 @@
                               : ('POOL_INFO.PRIMARY' | translate)
                           }}
                           )
-                          {{ pool?.activeProtocol === 1 ? 'SV2' : 'SV1' }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
+                          {{ protoLabel(pool?.activeProtocol) }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
                         </span>
-                        <span *ngIf="isDualPool" class="text-hint">{{ 'POOL_INFO.TITLE' | translate }} {{ (idx ?? 0) + 1 }} {{ pool?.activeProtocol === 1 ? 'SV2' : 'SV1' }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon></span>
+                        <span *ngIf="isDualPool" class="text-hint">{{ 'POOL_INFO.TITLE' | translate }} {{ (idx ?? 0) + 1 }} {{ protoLabel(pool?.activeProtocol) }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon></span>
                       </div>
 
                       <!-- Dual pool: show the pool allocation % in the title (right-aligned) -->
@@ -410,7 +415,7 @@
 
                     <div class="pool-tile-info__bottom">
                       <div class="pool-tile-info__line">
-                        <a class="pool-tile-hostlink pool-tile-info__value" [href]="getQuickLink(pool?.host, pool?.user)"
+                        <a class="pool-tile-hostlink pool-tile-info__value" [href]="pool?.activeProtocol === 2 ? null : getQuickLink(pool?.host, pool?.user)"
                            target="_blank"> {{ pool?.host }}</a>
                         <span class="pool-host-colon pool-tile-info__value">:{{ pool?.port }}</span>
                         <span class="pool-tile-info__label">&nbsp;{{ 'POOL_INFO.HOST' | translate }}</span>

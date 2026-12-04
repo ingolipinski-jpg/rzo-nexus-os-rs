@@ -13,6 +13,8 @@ use crate::config::sdkconfig as k;
 
 /// `StratumProtocol` `STRATUM_V2`
 pub const PROTOCOL_V2: u16 = 1;
+/// solo mining against a Bitcoin Core node (`getblocktemplate`, `gbt_client.rs`)
+pub const PROTOCOL_GBT: u16 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolConfig {
@@ -81,6 +83,10 @@ impl PoolConfig {
         }
         *self = new;
         true
+    }
+
+    pub fn is_gbt(&self) -> bool {
+        self.protocol == PROTOCOL_GBT
     }
 
     pub fn is_sv2(&self) -> bool {

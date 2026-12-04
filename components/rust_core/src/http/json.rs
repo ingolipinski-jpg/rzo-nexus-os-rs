@@ -90,6 +90,9 @@ pub struct ManagerPool {
     pub verify_blocked: Option<CString>,
     pub protocol: c_int,
     pub encrypted: bool,
+    /// GBT: the node's last block and its age in seconds (None: the change
+    /// was not seen, e.g. for the block found at boot)
+    pub block: Option<(u32, Option<u32>)>,
 }
 
 /// `manager_info_t`: what `getManagerInfoJson()` reported.
@@ -140,6 +143,12 @@ pub fn manager_info(m: &ManagerInfo, verbose: bool) -> Obj {
         }
         pool.double("pingRtt", p.ping_rtt)
             .double("pingLoss", p.ping_loss);
+        if let Some((height, age)) = p.block {
+            pool.uint("blockHeight", height as u64);
+            if let Some(age) = age {
+                pool.uint("blockAge", age as u64);
+            }
+        }
         if m.dual {
             pool.uint("bestDiff", p.best_session);
         }

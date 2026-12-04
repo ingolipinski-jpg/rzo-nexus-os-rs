@@ -331,38 +331,39 @@
                                 <nb-select formControlName="stratumProtocol">
                                     <nb-option [value]="0">{{ 'SETTINGS.STRATUM_V1' | translate }}</nb-option>
                                     <nb-option [value]="1">{{ 'SETTINGS.STRATUM_V2' | translate }}</nb-option>
+                                    <!-- experimental: only in the danger zone, or when already selected -->
+                                    <nb-option *ngIf="supportLevel >= 1 || form.controls['stratumProtocol'].value === 2" [value]="2">{{ 'SETTINGS.STRATUM_GBT' | translate }}</nb-option>
                                 </nb-select>
+                                <small *ngIf="form.controls['stratumProtocol'].value === 2">{{ 'SETTINGS.STRATUM_GBT_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="stratumURL" class="form-label">{{ 'SETTINGS.STRATUM_HOST' | translate
-                                }}:</label>
+                            <label for="stratumURL" class="form-label">{{ poolLabel(0, 'HOST') | translate }}:</label>
                             <div class="form-control-wrapper">
                                 <input nbInput id="stratumURL" type="text" formControlName="stratumURL" /><br />
-                                <small>{{ 'SETTINGS.STRATUM_HOST_HINT' | translate }}</small>
+                                <small>{{ poolLabel(0, 'HOST_HINT') | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="stratumPort" class="form-label">{{ 'SETTINGS.STRATUM_PORT' | translate
-                                }}:</label>
+                            <label for="stratumPort" class="form-label">{{ poolLabel(0, 'PORT') | translate }}:</label>
                             <div class="form-control-wrapper">
                                 <input nbInput id="stratumPort" formControlName="stratumPort" type="number" />
+                                <small *ngIf="isGbt(0)">{{ 'SETTINGS.GBT_PORT_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="stratumUser" class="form-label">{{ 'SETTINGS.STRATUM_USER' | translate
-                                }}:</label>
+                            <label for="stratumUser" class="form-label">{{ poolLabel(0, 'USER') | translate }}:</label>
                             <div class="form-control-wrapper">
                                 <input nbInput id="stratumUser" formControlName="stratumUser" type="text" />
+                                <small *ngIf="isGbt(0)">{{ 'SETTINGS.GBT_USER_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="stratumPassword" class="form-label">{{ 'SETTINGS.STRATUM_PASSWORD' | translate
-                                }}:</label>
+                            <label for="stratumPassword" class="form-label">{{ poolLabel(0, 'PASSWORD') | translate }}:</label>
                             <div class="input-with-icon">
                                 <input nbInput id="stratumPassword" formControlName="stratumPassword"
                                     [type]="showStratumPassword ? 'text' : 'password'"
-                                    placeholder="Enter stratum password" />
+                                    [placeholder]="isGbt(0) ? 'rpcuser:rpcpassword' : 'Enter stratum password'" />
                                 <button nbButton ghost (click)="toggleStratumPasswordVisibility()" type="button"
                                     class="icon-button">
                                     <nb-icon [icon]="showStratumPassword ? 'eye-off-outline' : 'eye-outline'"
@@ -406,7 +407,7 @@
                                 translate
                                 }}</nb-checkbox>
                         </div>
-                        <div class="form-row" style="align-items: flex-start;">
+                        <div class="form-row" style="align-items: flex-start;" *ngIf="form.controls['stratumProtocol'].value !== 2">
                             <nb-checkbox [checked]="form.controls['coinbaseVerifyMode'].value > 0"
                                          (checkedChange)="toggleCoinbaseVerify($event, 'coinbaseVerifyMode', 'lastCoinbaseVerifyMode')"
                                          style="margin-top: 6px;">
@@ -444,41 +445,42 @@
                                 <nb-select formControlName="fallbackStratumProtocol">
                                     <nb-option [value]="0">{{ 'SETTINGS.STRATUM_V1' | translate }}</nb-option>
                                     <nb-option [value]="1">{{ 'SETTINGS.STRATUM_V2' | translate }}</nb-option>
+                                    <!-- experimental: only in the danger zone, or when already selected -->
+                                    <nb-option *ngIf="supportLevel >= 1 || form.controls['fallbackStratumProtocol'].value === 2" [value]="2">{{ 'SETTINGS.STRATUM_GBT' | translate }}</nb-option>
                                 </nb-select>
+                                <small *ngIf="form.controls['fallbackStratumProtocol'].value === 2">{{ 'SETTINGS.STRATUM_GBT_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="fallbackStratumURL" class="form-label">{{ 'SETTINGS.STRATUM_HOST' | translate
-                                }}:</label>
+                            <label for="fallbackStratumURL" class="form-label">{{ poolLabel(1, 'HOST') | translate }}:</label>
                             <div class="form-control-wrapper">
                                 <input nbInput id="fallbackStratumURL" type="text"
                                     formControlName="fallbackStratumURL" /><br />
-                                <small>{{ 'SETTINGS.STRATUM_HOST_HINT' | translate }}</small>
+                                <small>{{ poolLabel(1, 'HOST_HINT') | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="fallbackStratumPort" class="form-label">{{ 'SETTINGS.STRATUM_PORT' | translate
-                                }}:</label>
+                            <label for="fallbackStratumPort" class="form-label">{{ poolLabel(1, 'PORT') | translate }}:</label>
                             <div class="form-control-wrapper">
                                 <input nbInput id="fallbackStratumPort" formControlName="fallbackStratumPort"
                                     type="number" />
+                                <small *ngIf="isGbt(1)">{{ 'SETTINGS.GBT_PORT_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="fallbackStratumUser" class="form-label">{{ 'SETTINGS.STRATUM_USER' | translate
-                                }}:</label>
+                            <label for="fallbackStratumUser" class="form-label">{{ poolLabel(1, 'USER') | translate }}:</label>
                             <div class="form-control-wrapper">
                                 <input nbInput id="fallbackStratumUser" formControlName="fallbackStratumUser"
                                     type="text" />
+                                <small *ngIf="isGbt(1)">{{ 'SETTINGS.GBT_USER_HINT' | translate }}</small>
                             </div>
                         </div>
                         <div class="form-row">
-                            <label for="fallbackStratumPassword" class="form-label">{{ 'SETTINGS.STRATUM_PASSWORD' |
-                                translate }}:</label>
+                            <label for="fallbackStratumPassword" class="form-label">{{ poolLabel(1, 'PASSWORD') | translate }}:</label>
                             <div class="input-with-icon">
                                 <input nbInput id="fallbackStratumPassword" formControlName="fallbackStratumPassword"
                                     [type]="showFallbackStratumPassword ? 'text' : 'password'"
-                                    placeholder="Enter stratum password" />
+                                    [placeholder]="isGbt(1) ? 'rpcuser:rpcpassword' : 'Enter stratum password'" />
                                 <button nbButton ghost (click)="toggleFallbackStratumPasswordVisibility()" type="button"
                                     class="icon-button">
                                     <nb-icon [icon]="showFallbackStratumPassword ? 'eye-off-outline' : 'eye-outline'"
@@ -522,7 +524,7 @@
                                 |
                                 translate }}</nb-checkbox>
                         </div>
-                        <div class="form-row" style="align-items: flex-start;">
+                        <div class="form-row" style="align-items: flex-start;" *ngIf="form.controls['fallbackStratumProtocol'].value !== 2">
                             <nb-checkbox [checked]="form.controls['fallbackCoinbaseVerifyMode'].value > 0"
                                          (checkedChange)="toggleCoinbaseVerify($event, 'fallbackCoinbaseVerifyMode', 'lastFallbackCoinbaseVerifyMode')"
                                          style="margin-top: 6px;">

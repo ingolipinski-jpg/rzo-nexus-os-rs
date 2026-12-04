@@ -318,6 +318,25 @@ export function poolDiff(pool: unknown): number {
 }
 
 /**
+ * The age of the node's last block (solo mining): "3 min", "1 h 40 min";
+ * "–" while unknown (the block found at boot: a template has no time of it).
+ */
+export function blockAge(seconds: number | null | undefined): string {
+  if (seconds == null) return '–';
+  const m = Math.floor(Math.max(0, seconds) / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** The pool protocol for the pool tiles (`activeProtocol`). */
+export function protoLabel(protocol: number | null | undefined): string {
+  switch (protocol) {
+    case 1: return 'SV2';
+    case 2: return 'GBT';
+    default: return 'SV1';
+  }
+}
+
+/**
  * Abbreviate long identifiers like pool users / wallet strings.
  * Example: "bc1p...30ay" (first 4 + "..." + last 4).
  */

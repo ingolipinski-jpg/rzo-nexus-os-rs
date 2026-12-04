@@ -78,6 +78,8 @@ import { maxAsicTemp,
   isBarMax,
   BAR_LIMITS,
   poolDiff,
+  protoLabel,
+  blockAge,
   abbrevMiddle,
   getAsicFrequencyBoundsFromAsic,
   FreqBounds,
@@ -448,6 +450,8 @@ export class HomeComponent implements AfterViewChecked, OnInit, OnDestroy {
 	public asicCoreVoltageMax(info: any): number { return this.asicVoltMax(info); }
 
   public poolDiff = poolDiff;
+  public protoLabel = protoLabel;
+  public blockAge = blockAge;
   public abbrevMiddle = abbrevMiddle;
   // --- GraphGuard
   // Step-Confirmation: how many consecutive "suspicious" samples in the same direction
@@ -985,6 +989,11 @@ export class HomeComponent implements AfterViewChecked, OnInit, OnDestroy {
    * @param host Pool hostname
    * @returns URL to the pool icon or the default pool icon
    */
+  /** The pool's icon: the Bitcoin symbol for solo mining against a node (GBT). */
+  public poolIcon(pool: { host?: string | null; activeProtocol?: number } | null | undefined): string {
+    return pool?.activeProtocol === 2 ? 'assets/pools/bitcoin.svg' : this.poolIconUrl(pool?.host);
+  }
+
   public poolIconUrl(host: string | undefined | null): string {
     const key = (host ?? '').trim().toLowerCase();
     if (!key) return DEFAULT_POOL_ICON_URL;

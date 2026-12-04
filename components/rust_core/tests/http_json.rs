@@ -99,6 +99,7 @@ fn pool(r: &mut Rng) -> ManagerPool {
         verify_blocked: pick(r),
         protocol: r.below(3) as c_int,
         encrypted: r.bool(),
+        block: None,
     }
 }
 

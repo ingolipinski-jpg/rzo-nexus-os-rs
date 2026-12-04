@@ -336,6 +336,19 @@ export class EditComponent implements OnInit {
         this.updatePIDFieldStates();
         this.updateFan1FieldStates();
 
+        // the usual port with the protocol: a node's RPC (8332) or Stratum
+        // (3333), unless one was entered by hand
+        for (const [proto, port] of [['stratumProtocol', 'stratumPort'], ['fallbackStratumProtocol', 'fallbackStratumPort']]) {
+          this.form.controls[proto].valueChanges.subscribe((v) => {
+            const c = this.form.controls[port];
+            if (v === 2 && Number(c.value) === 3333) {
+              c.setValue(8332);
+            } else if (v !== 2 && Number(c.value) === 8332) {
+              c.setValue(3333);
+            }
+          });
+        }
+
       });
   }
 
@@ -704,16 +717,29 @@ export class EditComponent implements OnInit {
       });
   }
 
+  /** The pool is solo mining against a Bitcoin Core node (protocol 2). */
+  public isGbt(i: 0 | 1): boolean {
+    return this.form?.get(i === 0 ? 'stratumProtocol' : 'fallbackStratumProtocol')?.value === 2;
+  }
+
+  /** The translation key of a pool field's label or hint (HOST, HOST_HINT,
+   *  PORT, USER, PASSWORD): a node's for solo mining, else Stratum's. */
+  public poolLabel(i: 0 | 1, key: string): string {
+    return (this.isGbt(i) ? 'SETTINGS.GBT_' : 'SETTINGS.STRATUM_') + key;
+  }
+
   public poolTabHeader(i: 0 | 1) {
     const protoKey = i === 0 ? 'stratumProtocol' : 'fallbackStratumProtocol';
     const proto = this.form?.get(protoKey)?.value;
-    const protoLabel = proto === 1 ? ' (SV2)' : ' (SV1)';
+    const protoLabel = proto === 2 ? ' (GBT)' : proto === 1 ? ' (SV2)' : ' (SV1)';
+    // solo mining against a node: no Stratum
+    const kind = proto === 2 ? '_POOL' : '_STRATUM_POOL';
 
     if (this.form?.get("poolMode")?.value == 0) {
       if (i == 0) {
-        return this.translate.instant('SETTINGS.PRIMARY_STRATUM_POOL') + protoLabel;
+        return this.translate.instant('SETTINGS.PRIMARY' + kind) + protoLabel;
       }
-      return this.translate.instant('SETTINGS.FALLBACK_STRATUM_POOL') + protoLabel;
+      return this.translate.instant('SETTINGS.FALLBACK' + kind) + protoLabel;
     }
     return `Pool ${i + 1}` + protoLabel;
   }

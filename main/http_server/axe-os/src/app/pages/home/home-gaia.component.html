@@ -213,15 +213,15 @@
       <ng-template #gaiaPool let-pool="pool" let-idx="idx" let-fallback="fallback">
         <div class="nerd-pool" [class.nerd-pool--down]="!pool?.connected && !poolsPaused">
           <div class="nerd-pool__head">
-            <a [href]="getQuickLink(pool?.host, pool?.user)" target="_blank" class="nerd-pool__iconlink">
-              <img [src]="poolIconUrl(pool?.host)" class="nerd-pool__icon" alt="pool" (error)="onPoolIconError($event, pool?.host)" />
+            <a [href]="pool?.activeProtocol === 2 ? null : getQuickLink(pool?.host, pool?.user)" target="_blank" class="nerd-pool__iconlink">
+              <img [src]="poolIcon(pool)" class="nerd-pool__icon" alt="pool" (error)="onPoolIconError($event, pool?.host)" />
             </a>
             <div class="nerd-pool__id">
-              <a class="nerd-pool__host" [href]="getQuickLink(pool?.host, pool?.user)" target="_blank">{{ pool?.host }}<span class="nerd-pool__port">:{{ pool?.port }}</span></a>
+              <a class="nerd-pool__host" [href]="pool?.activeProtocol === 2 ? null : getQuickLink(pool?.host, pool?.user)" target="_blank">{{ pool?.host }}<span class="nerd-pool__port">:{{ pool?.port }}</span></a>
               <span class="nerd-pool__meta">
                 <ng-container *ngIf="isDualPool; else poolRole">{{ 'POOL_INFO.TITLE' | translate }} {{ (idx ?? 0) + 1 }}</ng-container>
                 <ng-template #poolRole>{{ (fallback ? 'POOL_INFO.FALLBACK' : 'POOL_INFO.PRIMARY') | translate }}</ng-template>
-                · {{ pool?.activeProtocol === 1 ? 'SV2' : 'SV1' }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
+                · {{ protoLabel(pool?.activeProtocol) }}<nb-icon *ngIf="pool?.encrypted" icon="lock-outline" title="Encrypted"></nb-icon>
               </span>
             </div>
             <span class="nerd-pool__dot" [class.is-on]="pool?.connected" aria-hidden="true"></span>
@@ -229,14 +229,21 @@
 
           <div class="nerd-pool__stats" [class.nerd-pool__stats--two]="poolStatCount(pool) === 4" *ngIf="pool?.connected; else poolDown">
             <div class="nerd-pool__stat">
-              <span class="nerd-pool__stat-value">{{ poolDiff(pool) | number:'1.0-0' }}</span>
+              <span class="nerd-pool__stat-value" *ngIf="pool?.activeProtocol !== 2">{{ poolDiff(pool) | number:'1.0-0' }}</span>
+              <!-- solo mining (GBT): shares count at the network difficulty -->
+              <span class="nerd-pool__stat-value" *ngIf="pool?.activeProtocol === 2"><ng-container *ngIf="splitHumanReadable(pool?.networkDifficulty | humanReadable) as nd">{{ nd.value }}<span class="u" *ngIf="nd.unit">{{ nd.unit }}</span></ng-container></span>
               <span class="nerd-pool__stat-label">{{ 'POOL_INFO.DIFF' | translate }}</span>
             </div>
             <div class="nerd-pool__stat">
               <span class="nerd-pool__stat-value"><ng-container *ngIf="splitHumanReadable(pool?.bestDiff | humanReadable) as bd">{{ bd.value }}<span class="u" *ngIf="bd.unit">{{ bd.unit }}</span></ng-container></span>
               <span class="nerd-pool__stat-label">{{ 'HOME.BEST_DIFF_BOOT' | translate }}</span>
             </div>
-            <div class="nerd-pool__stat">
+            <!-- solo mining (GBT): the node's last block and how long ago -->
+            <div class="nerd-pool__stat" *ngIf="pool?.activeProtocol === 2 && pool?.blockHeight">
+              <span class="nerd-pool__stat-value">{{ pool.blockHeight | number:'1.0-0' }}</span>
+              <span class="nerd-pool__stat-label">{{ blockAge(pool.blockAge) }}</span>
+            </div>
+            <div class="nerd-pool__stat" *ngIf="pool?.activeProtocol !== 2">
               <span class="nerd-pool__stat-value" [class.is-bad]="rejectRate(idx) > 0">{{ rejectRate(idx) | number:'1.2-2' }}<span class="u">%</span></span>
               <span class="nerd-pool__stat-label">{{ 'HOME.REJECTED' | translate }}</span>
             </div>

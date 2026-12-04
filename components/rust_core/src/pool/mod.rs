@@ -10,6 +10,9 @@
 pub mod coinbase;
 pub mod coinbase_verify;
 pub mod dispatch;
+pub mod gbt;
+pub mod gbt_client;
+pub mod gbt_parse;
 pub mod manager;
 pub mod stats;
 pub mod stratum_config;
