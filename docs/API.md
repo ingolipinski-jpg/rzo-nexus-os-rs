@@ -233,6 +233,7 @@ Full device configuration. Used by the Settings page.
   "deviceModel": "NerdQAxe+",
   "version": "1.2.3",
   "otp": true,
+  "apActive": false,
   "can": { "hasExtension": false, "enabled": false },
 
   "frequency": 525,
@@ -243,6 +244,8 @@ Full device configuration. Used by the Settings page.
   "defaultVrFrequency": 500,
   "ecoFrequency": 400,
   "ecoCoreVoltage": 1100,
+  "absMinCoreVoltage": 1050,
+  "absMaxCoreVoltage": 1400,
   "frequencyOptions": [400, 450, 490, 525, 550, 575, 600],
   "voltageOptions": [1000, 1050, 1100, 1150, 1200, 1250],
 
@@ -261,6 +264,7 @@ Full device configuration. Used by the Settings page.
       "protocol": 0,
       "sv2AuthorityPubkey": "",
       "sv2ChannelType": 0,
+      "sv2RequireAuth": false,
       "coinbaseVerifyMode": 1,
       "coinbaseMaxFee": 3.0,
       "coinbaseVerifyForce": false
@@ -278,15 +282,30 @@ Full device configuration. Used by the Settings page.
     }
   ],
   "invertFanPolarity": 0,
+  "pidUseMax": true,
 
   "hostname": "nerdqaxe",
   "ssid": "MyWiFi",
 
+  "mempoolCustom": false,
+  "mempoolUrl": "",
+
   "flipScreen": 0,
   "invertScreen": 0,
-  "autoScreenOff": 0
+  "autoScreenOff": 0,
+  "autoScreenOffTimeout": 30
 }
 ```
+
+Fields that are easy to miss:
+
+- `apActive`: `true` while the device runs its own setup access point (same flag as in `GET /api/v2/identify`).
+- `absMinCoreVoltage` / `absMaxCoreVoltage`: the board's hard limits for `coreVoltage`, in mV. The Settings page uses them to validate the voltage field.
+- `pools[].sv2RequireAuth`: refuse to connect to the pool unless the server certificate is verified against `sv2AuthorityPubkey` (Stratum V2). With no key set, the miner does not connect.
+- `pidUseMax`: the PID loop follows the highest of the ASIC and voltage regulator temperatures. Only present on boards that support it.
+- `mempoolCustom` / `mempoolUrl`: use a custom mempool endpoint (`mempoolUrl`) instead of the default mempool.space.
+- `autoScreenOffTimeout`: seconds until the screen turns off when `autoScreenOff` is enabled. Values from 5 to 3600 are accepted on `PATCH`, anything else is ignored.
+
 
 #### `PATCH /api/v2/settings`
 
