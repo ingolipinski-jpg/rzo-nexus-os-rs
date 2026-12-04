@@ -46,3 +46,6 @@ release/
 esp-miner-*.bin
 # flashed images in the repo root (flash scripts)
 /*.bin
+
+# Python bytecode
+__pycache__/
