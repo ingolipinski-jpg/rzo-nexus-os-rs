@@ -63,6 +63,11 @@ impl ChainGuard {
         fits
     }
 
+    /// Whether the pool's latest job is another chain's.
+    pub fn current_foreign(&self) -> bool {
+        self.jobs.back().is_some_and(|&(_, _, fits)| !fits)
+    }
+
     /// The height of `job_id` if it is another chain's; None for a job of
     /// the pool's chain or one not seen (no coinbase decoded).
     pub fn foreign(&self, job_id: &[u8]) -> Option<u32> {
@@ -98,6 +103,10 @@ mod tests {
         assert!(!g.on_job(&id(13), 930_123));
         assert!(!g.on_job(&id(14), 12_345));
         assert!(!g.on_job(&id(15), 978_607));
+        // the latest job decides whether the pool mines another chain now
+        assert!(g.current_foreign());
+        assert!(g.on_job(&id(16), 978_602));
+        assert!(!g.current_foreign());
         // the verdict stays with the job for its shares
         assert_eq!(g.foreign(&id(13)), Some(930_123));
         assert_eq!(g.foreign(&id(11)), None);
