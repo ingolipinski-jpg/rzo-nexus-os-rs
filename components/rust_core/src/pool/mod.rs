@@ -7,6 +7,7 @@
 //! `tests/pool_policy.rs`. In dual-pool mode a disconnected
 //! pool's difficulty is forgotten, so it does not lower the ASIC difficulty.
 
+pub mod chain_guard;
 pub mod coinbase;
 pub mod coinbase_verify;
 pub mod dispatch;

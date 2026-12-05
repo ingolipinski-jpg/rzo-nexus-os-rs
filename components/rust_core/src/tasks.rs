@@ -150,9 +150,9 @@ impl ResultEnv for Results {
             );
         }
     }
-    fn check_difficulty(&mut self, pool: c_int, difficulty: f64, nbits: u32) {
+    fn check_difficulty(&mut self, pool: c_int, difficulty: f64, nbits: u32, job_id: &[u8]) {
         mgr::pool_mgr_check_best_diff(pool, difficulty, nbits);
-        mgr::pool_mgr_check_found_block(pool, difficulty, nbits);
+        mgr::pool_mgr_check_found_block(pool, difficulty, nbits, job_id);
     }
 }
 
