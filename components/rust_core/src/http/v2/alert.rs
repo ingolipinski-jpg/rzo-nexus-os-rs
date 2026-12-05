@@ -23,6 +23,7 @@ pub struct AlertInfo {
     pub coinbase_verify: bool,
     pub show_block_found_screen: bool,
     pub heartbeat_hours: u16,
+    pub hardware_fault: bool,
 }
 
 pub fn alert_info(a: &AlertInfo) -> Json {
@@ -33,7 +34,8 @@ pub fn alert_info(a: &AlertInfo) -> Json {
         .int("bestDiffEnable", a.best_diff as i64)
         .int("coinbaseVerifyEnable", a.coinbase_verify as i64)
         .int("showBlockFoundScreen", a.show_block_found_screen as i64)
-        .uint("heartbeatHours", a.heartbeat_hours as u64);
+        .uint("heartbeatHours", a.heartbeat_hours as u64)
+        .int("hardwareFaultEnable", a.hardware_fault as i64);
     d.into()
 }
 
@@ -51,6 +53,11 @@ pub fn settings_alert(doc: &Json) -> Vec<Write> {
         boolean(f("coinbaseVerifyEnable")),
     );
     out.bool(S::ShowBlockFound, 0, boolean(f("showBlockFoundScreen")));
+    out.bool(
+        S::DiscordHardwareFault,
+        0,
+        boolean(f("hardwareFaultEnable")),
+    );
     out.num(
         S::HeartbeatHours,
         0,
@@ -77,6 +84,7 @@ pub(crate) fn get(req: &mut Request) -> EspErr {
         show_block_found_screen: cfg_flag(b"block_found_en", k::SHOW_BLOCK_FOUND_ENABLE_VALUE),
         heartbeat_hours: config::get_u16(b"alrt_hb_intv", 0)
             .min(crate::services::heartbeat::MAX_HOURS),
+        hardware_fault: cfg_flag(b"alrt_disc_hw_en", 0),
     };
     send_doc(req, alert_info(&a))
 }

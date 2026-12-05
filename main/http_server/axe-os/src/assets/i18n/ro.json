@@ -524,6 +524,8 @@
     "BEST_DIFF_FOUND_DESC": "se declanșează când dispozitivul găsește o nouă dificultate optimă",
     "COINBASE_VERIFY_FAILED": "Verificare coinbase eșuată",
     "COINBASE_VERIFY_FAILED_DESC": "se declanșează când coinbase-ul pool-ului nu conține adresa dvs. sau depășește limita de taxe configurată",
+    "HARDWARE_FAULT": "Defect hardware",
+    "HARDWARE_FAULT_DESC": "se declanșează o dată când supraîncălzirea sau un defect al regulatorului oprește ASIC-urile",
     "METRICS": "Metrici",
     "METRICS_DESC": "trimite regulat hashrate-ul, temperaturile, puterea, share-urile și cea mai bună dificultate",
     "METRICS_EVERY": "la fiecare {{hours}} h"

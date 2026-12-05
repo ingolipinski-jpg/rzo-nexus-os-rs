@@ -40,6 +40,7 @@ pub fn load_config() {
             sdkconfig::ALERT_DISCORD_BEST_DIFF_ENABLE_VALUE,
         ),
         coinbase_verify: on(b"alrt_disc_cb_en", 0),
+        hardware_fault: on(b"alrt_disc_hw_en", 0),
         heartbeat_hours: config::get_u16(b"alrt_hb_intv", 0)
             .min(crate::services::heartbeat::MAX_HOURS),
     });
@@ -142,6 +143,31 @@ pub(crate) mod api {
             0,
             0,
         )
+    }
+
+    /// A hardware fault was latched (`system::error`): its name and, for the
+    /// overheat faults, the temperatures and limits of its status word.
+    pub fn discord_send_hardware_fault(error: c_int, status: u32) -> bool {
+        let what = crate::system::error_text(error).to_string_lossy();
+        let temps = matches!(
+            error,
+            crate::system::error::TEMP_FAULT | crate::system::error::VREG_TEMP_FAULT
+        )
+        .then(|| {
+            (
+                (status >> 24) as u8,
+                (status >> 16) as u8,
+                (status >> 8) as u8,
+                status as u8,
+            )
+        });
+        let message = alerts::text::hardware_fault(&what, temps, status);
+        let (ip, mac) = if alerts::enabled(alerts::Kind::HardwareFault) {
+            device()
+        } else {
+            (String::new(), String::new())
+        };
+        alerts::send_message(alerts::Kind::HardwareFault, &message, &ip, &mac)
     }
 
     pub fn discord_send_coinbase_verify_failed(

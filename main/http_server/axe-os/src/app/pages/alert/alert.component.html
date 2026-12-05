@@ -43,6 +43,13 @@
         </div>
 
         <div class="form-row">
+          <nb-checkbox formControlName="hardwareFaultEnable" class="cb-line">
+            <span class="cb-title">{{ 'DISCORD.HARDWARE_FAULT' | translate }}</span>
+            <span class="cb-desc">— {{ 'DISCORD.HARDWARE_FAULT_DESC' | translate }}</span>
+          </nb-checkbox>
+        </div>
+
+        <div class="form-row">
           <nb-checkbox formControlName="heartbeatEnable" class="cb-line">
             <span class="cb-title">{{ 'DISCORD.METRICS' | translate }}</span>
             <span class="cb-desc">— {{ 'DISCORD.METRICS_DESC' | translate }}</span>

@@ -526,6 +526,8 @@
     "BEST_DIFF_FOUND_DESC": "triggers when the device finds a new best difficulty",
     "COINBASE_VERIFY_FAILED": "Coinbase verification failed",
     "COINBASE_VERIFY_FAILED_DESC": "triggers when the pool's coinbase does not contain your address or exceeds the configured fee limit",
+    "HARDWARE_FAULT": "Hardware fault",
+    "HARDWARE_FAULT_DESC": "triggers once when overheating or a regulator fault switches the ASICs off",
     "METRICS": "Metrics",
     "METRICS_DESC": "sends hashrate, temperatures, power, shares and best difficulty regularly",
     "METRICS_EVERY": "every {{hours}} h"

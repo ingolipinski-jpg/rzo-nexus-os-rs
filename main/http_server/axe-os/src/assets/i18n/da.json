@@ -522,6 +522,8 @@
     "BEST_DIFF_FOUND_DESC": "udløses, når enheden finder en ny bedste sværhedsgrad",
     "COINBASE_VERIFY_FAILED": "Coinbase-verifikation mislykkedes",
     "COINBASE_VERIFY_FAILED_DESC": "udløses, når poolens coinbase ikke indeholder din adresse eller overskrider den konfigurerede gebyrgrænse",
+    "HARDWARE_FAULT": "Hardwarefejl",
+    "HARDWARE_FAULT_DESC": "udløses én gang, når overophedning eller en regulatorfejl slukker ASIC'erne",
     "METRICS": "Målinger",
     "METRICS_DESC": "sender regelmæssigt hashrate, temperaturer, effekt, shares og bedste sværhedsgrad",
     "METRICS_EVERY": "hver {{hours}}. time"

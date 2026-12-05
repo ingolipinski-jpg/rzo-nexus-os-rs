@@ -218,11 +218,20 @@ fn set_ip(ip: &CStr) {
     }
 }
 
-/// A hardware fault (the power task): replaces any other error.
+/// A hardware fault (the power task): replaces any other error. A fault
+/// newly latched (the power task sets it on every cycle) sends the hardware
+/// fault alert once.
 pub fn set_error(e: c_int, code: u32) {
-    let mut s = state();
-    s.error = e;
-    s.error_code = code;
+    let new = {
+        let mut s = state();
+        let new = s.error != e;
+        s.error = e;
+        s.error_code = code;
+        new
+    };
+    if new && (error::TEMP_FAULT..=error::VOUT_FAULT).contains(&e) {
+        crate::services::discord::api::discord_send_hardware_fault(e, code);
+    }
 }
 
 /// A non-hardware error (coinbase verification): only if there is none, so

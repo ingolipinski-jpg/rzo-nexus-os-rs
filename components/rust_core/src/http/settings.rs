@@ -85,6 +85,7 @@ pub enum Setting {
     /// num: flip screen | auto screen off << 1
     CanDisplay = 63,
     HeartbeatHours = 65,
+    DiscordHardwareFault = 66,
 }
 
 /// A value for a setter: numbers and bools as `num`, strings as `text`

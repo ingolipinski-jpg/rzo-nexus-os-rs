@@ -524,6 +524,8 @@
     "BEST_DIFF_FOUND_DESC": "se déclenche lorsque l’appareil trouve une nouvelle meilleure difficulté",
     "COINBASE_VERIFY_FAILED": "Vérification coinbase échouée",
     "COINBASE_VERIFY_FAILED_DESC": "se déclenche lorsque la coinbase du pool ne contient pas votre adresse ou dépasse la limite de frais configurée",
+    "HARDWARE_FAULT": "Défaut matériel",
+    "HARDWARE_FAULT_DESC": "se déclenche une fois quand une surchauffe ou un défaut du régulateur coupe les ASIC",
     "METRICS": "Métriques",
     "METRICS_DESC": "envoie régulièrement le hashrate, les températures, la puissance, les shares et la meilleure difficulté",
     "METRICS_EVERY": "toutes les {{hours}} h"

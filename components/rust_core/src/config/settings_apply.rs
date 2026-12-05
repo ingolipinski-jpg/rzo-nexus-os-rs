@@ -123,6 +123,7 @@ pub fn apply(w: &Write, applied: &mut Applied, pid_use_max: bool, s: &mut impl S
         DiscordBlockFound => s.set_u16(b"alrt_disc_bf_en", b),
         DiscordBestDiff => s.set_u16(b"alrt_disc_bd_en", b),
         DiscordCoinbaseVerify => s.set_u16(b"alrt_disc_cb_en", b),
+        DiscordHardwareFault => s.set_u16(b"alrt_disc_hw_en", b),
         ShowBlockFound => s.set_u16(b"block_found_en", b),
         HeartbeatHours => s.set_u16(b"alrt_hb_intv", u16v),
         // CAN node commands go to the node, not the config

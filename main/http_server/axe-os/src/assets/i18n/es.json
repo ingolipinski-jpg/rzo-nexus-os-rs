@@ -524,6 +524,8 @@
     "BEST_DIFF_FOUND_DESC": "se activa cuando el dispositivo encuentra una nueva mejor dificultad",
     "COINBASE_VERIFY_FAILED": "Verificación de coinbase fallida",
     "COINBASE_VERIFY_FAILED_DESC": "se activa cuando la coinbase del pool no contiene tu dirección o excede el límite de comisión configurado",
+    "HARDWARE_FAULT": "Fallo de hardware",
+    "HARDWARE_FAULT_DESC": "se activa una vez cuando un sobrecalentamiento o un fallo del regulador apaga los ASIC",
     "METRICS": "Métricas",
     "METRICS_DESC": "envía regularmente el hashrate, las temperaturas, la potencia, los shares y la mejor dificultad",
     "METRICS_EVERY": "cada {{hours}} h"

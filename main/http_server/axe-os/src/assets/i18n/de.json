@@ -526,6 +526,8 @@
     "BEST_DIFF_FOUND_DESC": "wird ausgelöst, wenn das Gerät eine neue beste Schwierigkeit findet",
     "COINBASE_VERIFY_FAILED": "Coinbase-Verifizierung fehlgeschlagen",
     "COINBASE_VERIFY_FAILED_DESC": "wird ausgelöst, wenn die Coinbase des Pools deine Adresse nicht enthält oder das konfigurierte Gebührenlimit überschreitet",
+    "HARDWARE_FAULT": "Hardware-Fehler",
+    "HARDWARE_FAULT_DESC": "wird einmal ausgelöst, wenn Überhitzung oder ein Regler-Fehler die ASICs abschaltet",
     "METRICS": "Metriken",
     "METRICS_DESC": "sendet regelmäßig Hashrate, Temperaturen, Leistung, Shares und beste Schwierigkeit",
     "METRICS_EVERY": "alle {{hours}} h"

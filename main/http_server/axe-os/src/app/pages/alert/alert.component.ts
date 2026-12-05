@@ -45,6 +45,7 @@ export class AlertComponent implements OnInit {
           blockFoundEnable: [data?.blockFoundEnable === 1],
           bestDiffEnable: [data?.bestDiffEnable === 1],
           coinbaseVerifyEnable: [data?.coinbaseVerifyEnable === 1],
+          hardwareFaultEnable: [data?.hardwareFaultEnable === 1],
           // metrics message: heartbeatHours 0 is off
           heartbeatEnable: [(data?.heartbeatHours ?? 0) > 0],
           heartbeatInterval: [(data?.heartbeatHours ?? 0) > 0 ? data.heartbeatHours : 1],
@@ -65,6 +66,7 @@ export class AlertComponent implements OnInit {
       blockFoundEnable: !!form.blockFoundEnable,
       bestDiffEnable: !!form.bestDiffEnable,
       coinbaseVerifyEnable: !!form.coinbaseVerifyEnable,
+      hardwareFaultEnable: !!form.hardwareFaultEnable,
       heartbeatHours: form.heartbeatEnable ? Number(form.heartbeatInterval) || 1 : 0,
     };
     if (form.webhookUrl !== 'WEBHOOK') {

@@ -31,6 +31,7 @@ pub struct Config {
     pub block_found: bool,
     pub best_diff: bool,
     pub coinbase_verify: bool,
+    pub hardware_fault: bool,
     /// the metrics message interval in hours, 0: off
     pub heartbeat_hours: u16,
 }
@@ -87,6 +88,20 @@ pub mod text {
             )
         } else {
             head
+        }
+    }
+
+    /// A latched hardware fault: the ASIC voltage is off. `temps` (chip,
+    /// chip limit, VR, VR limit in °C) for the overheat faults, else the
+    /// regulator's status word.
+    pub fn hardware_fault(what: &str, temps: Option<(u8, u8, u8, u8)>, status: u32) -> String {
+        let head = format!(":fire: Hardware fault: **{what}**, the ASIC voltage is switched off!");
+        match temps {
+            Some((chip, chip_limit, vr, vr_limit)) => format!(
+                "{head}\nChip: {chip} °C (limit {chip_limit} °C), VR: {vr} °C (limit {vr_limit} °C)"
+            ),
+            None if status != 0 => format!("{head}\nStatus: 0x{status:08x}"),
+            None => head,
         }
     }
 
@@ -156,6 +171,7 @@ pub enum Kind {
     BlockFound,
     BestDiff,
     CoinbaseVerify,
+    HardwareFault,
 }
 
 pub fn enabled(kind: Kind) -> bool {
@@ -166,7 +182,17 @@ pub fn enabled(kind: Kind) -> bool {
         Kind::BlockFound => c.block_found,
         Kind::BestDiff => c.best_diff,
         Kind::CoinbaseVerify => c.coinbase_verify,
+        Kind::HardwareFault => c.hardware_fault,
     }
+}
+
+/// Queues a ready message of `kind` with the device block; false if
+/// disabled or the queue is full.
+pub fn send_message(kind: Kind, message: &str, ip: &str, mac: &str) -> bool {
+    if !enabled(kind) {
+        return false;
+    }
+    enqueue(message, ip, if mac.is_empty() { "unknown" } else { mac })
 }
 
 /// The `ALERT_*` codes.
@@ -177,6 +203,7 @@ pub mod kind {
     pub const BLOCK_FOUND: c_int = 2;
     pub const BEST_DIFF: c_int = 3;
     pub const COINBASE_VERIFY: c_int = 4;
+    pub const HARDWARE_FAULT: c_int = 5;
 }
 
 fn kind_of(k: c_int) -> Option<Kind> {
@@ -186,6 +213,7 @@ fn kind_of(k: c_int) -> Option<Kind> {
         2 => Kind::BlockFound,
         3 => Kind::BestDiff,
         4 => Kind::CoinbaseVerify,
+        5 => Kind::HardwareFault,
         _ => return None,
     })
 }
@@ -230,6 +258,8 @@ pub fn send(
         Kind::BlockFound => text::block_found(diff, network_diff),
         Kind::BestDiff => text::best_diff(diff, network_diff),
         Kind::CoinbaseVerify => text::coinbase_verify_failed(pool, user_sats, total_sats, mode),
+        // built by the caller (send_message)
+        Kind::HardwareFault => return false,
     };
     enqueue(&message, ip, if mac.is_empty() { "unknown" } else { mac })
 }
@@ -277,6 +307,17 @@ fn post_message(message: &str, post: &mut impl FnMut(&str, &str) -> c_int) -> bo
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn hardware_fault_texts() {
+        let t = text::hardware_fault("MINER OVERHEATED", Some((78, 75, 61, 105)), 0);
+        assert!(t.contains("MINER OVERHEATED") && t.contains("78 °C (limit 75 °C)"));
+        assert!(t.contains("VR: 61 °C (limit 105 °C)"));
+        let t = text::hardware_fault("PSU FAULT", None, 0x0841);
+        assert!(t.ends_with("Status: 0x00000841"), "{t}");
+        assert!(!text::hardware_fault("PSU FAULT", None, 0).contains("Status"));
+    }
+
     use super::*;
 
     #[test]

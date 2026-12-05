@@ -359,9 +359,12 @@ Returns webhook alert configuration. The webhook URL is **not** returned for sec
   "blockFoundEnable": 1,
   "bestDiffEnable": 0,
   "coinbaseVerifyEnable": 0,
+  "hardwareFaultEnable": 0,
   "showBlockFoundScreen": 1
 }
 ```
+
+`hardwareFaultEnable`: an alert once when overheating or a voltage regulator fault (PSU, current or voltage protection) switches the ASICs off, with the fault and, for overheating, the chip and VR temperatures and their limits.
 
 #### `PATCH /api/v2/alert`
 
@@ -376,6 +379,7 @@ Update alert configuration. Requires OTP.
   "blockFoundEnable": true,
   "bestDiffEnable": false,
   "coinbaseVerifyEnable": false,
+  "hardwareFaultEnable": true,
   "showBlockFoundScreen": true
 }
 ```
