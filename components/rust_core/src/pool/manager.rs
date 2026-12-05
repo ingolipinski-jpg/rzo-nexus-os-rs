@@ -318,9 +318,6 @@ pub struct Task {
     block_seen_s: AtomicU32,
     /// which jobs belong to the chain the pool mostly mines
     chain: Mutex<crate::pool::chain_guard::ChainGuard>,
-    /// dual pool: its work goes to the other pool while it sends another
-    /// chain's job
-    diverted: AtomicBool,
 }
 
 impl Task {
@@ -349,7 +346,6 @@ impl Task {
             block_height: AtomicU32::new(0),
             block_seen_s: AtomicU32::new(0),
             chain: Mutex::new(Default::default()),
-            diverted: AtomicBool::new(false),
         }
     }
 
@@ -1460,39 +1456,7 @@ impl Manager {
             self.task(i)
                 .is_some_and(|t| t.valid_notify.load(Acquire) && !self.is_verify_blocked(i))
         };
-        let mut valid = [valid(0), valid(1)];
-        // dual pool: a pool whose current job is another chain's (a pool
-        // that mixes in other coins' jobs) gets no work while the other
-        // pool has work of its own chain
-        if self.is_dual() {
-            let foreign = |i| {
-                self.task(i)
-                    .is_some_and(|t| lock(&t.chain).current_foreign())
-            };
-            let foreign = [foreign(0), foreign(1)];
-            for i in 0..2 {
-                let divert = foreign[i] && valid[1 - i] && !foreign[1 - i];
-                if let Some(t) = self.task(i) {
-                    if t.diverted.swap(divert, AcqRel) != divert {
-                        if divert {
-                            log!(
-                                Info,
-                                TAG,
-                                "pool {} sends another chain's job: all work to pool {} meanwhile",
-                                i + 1,
-                                2 - i
-                            );
-                        } else {
-                            log!(Info, TAG, "pool {} has work of its chain again", i + 1);
-                        }
-                    }
-                }
-                if divert {
-                    valid[i] = false;
-                }
-            }
-        }
-        self.policy.next_pool(valid)
+        self.policy.next_pool([valid(0), valid(1)])
     }
 
     fn selected(&self) -> c_int {
