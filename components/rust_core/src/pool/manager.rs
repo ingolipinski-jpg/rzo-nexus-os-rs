@@ -557,7 +557,7 @@ impl Task {
                         "GBT: share for job {} not known any more",
                         job_id.to_string_lossy()
                     ),
-                    Err(e) => log!(Error, self.tag, "GBT: submitblock failed: {e:?}"),
+                    Err(e) => log!(Error, self.tag, "GBT: submitblock failed: {e}"),
                 }
             }
             Proto::V2 {
@@ -817,7 +817,7 @@ impl Ctx {
         log!(Info, t.tag, "GBT: solo mining to {address} via {ip}:{port}");
         let mut hooks = GbtLoop { c: self };
         if let Some(e) = gbt_client::run(&mut rpc, &mut hooks, session, t.tag) {
-            log!(Error, t.tag, "GBT: {e:?}");
+            log!(Error, t.tag, "GBT: {e}");
         }
     }
 }

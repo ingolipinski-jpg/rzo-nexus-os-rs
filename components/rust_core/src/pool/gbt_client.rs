@@ -51,6 +51,39 @@ pub enum Fail {
     Answer(gbt_parse::Error),
 }
 
+/// What the user can check: the RPC login, rpcallowip and rpcwhitelist,
+/// the node itself.
+impl core::fmt::Display for Fail {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Fail::Connect => write!(
+                f,
+                "cannot connect to the node (is it running, is rpcbind on this address, is the port right?)"
+            ),
+            Fail::Http(401) => write!(
+                f,
+                "wrong RPC user or password (the password field is rpcuser:rpcpassword)"
+            ),
+            Fail::Http(403) => write!(
+                f,
+                "the node refused the request (rpcallowip must allow this miner, rpcwhitelist the methods)"
+            ),
+            Fail::Http(code) => write!(f, "the node answered HTTP {code}"),
+            Fail::Read => write!(
+                f,
+                "the connection broke during the answer (a node closes it for a miner rpcallowip does not allow)"
+            ),
+            Fail::Answer(gbt_parse::Error::Rpc(msg)) => write!(f, "the node answered: {msg}"),
+            Fail::Answer(e) => write!(f, "unexpected answer from the node ({e:?})"),
+            Fail::Stale => write!(
+                f,
+                "no new block from the node for {} h: stuck (no peers, a stalled sync?)",
+                STALE_MS / 3_600_000
+            ),
+        }
+    }
+}
+
 /// A piece of a request body: as it is, or written as hex.
 #[derive(Clone, Copy)]
 pub enum Part<'a> {
@@ -385,7 +418,7 @@ pub fn run(
                     log!(
                         Warn,
                         tag,
-                        "GBT: no waitfornewblock ({e:?}; Bitcoin Core 29+, allowed for the RPC user): asking every {} s",
+                        "GBT: no waitfornewblock ({e}; Bitcoin Core 29+, allowed for the RPC user): asking every {} s",
                         POLL_MS / 1000
                     );
                     long_poll = false;
@@ -416,12 +449,7 @@ pub fn run(
         match tip_since {
             Some((t, since)) if t == tip => {
                 if now.saturating_sub(since) >= STALE_MS {
-                    log!(
-                        Error,
-                        tag,
-                        "GBT: no new block from the node for {} h: stuck (no peers, a stalled sync?)",
-                        STALE_MS / 3_600_000
-                    );
+                    // (the caller logs the failure)
                     lock().stale_tip = Some(tip);
                     return Some(Fail::Stale);
                 }
@@ -466,7 +494,7 @@ pub fn run(
                 Err(e) => log!(
                     Warn,
                     tag,
-                    "GBT: no empty job on the new block (getmininginfo: {e:?}; Bitcoin Core 29+, allowed for the RPC user)"
+                    "GBT: no empty job on the new block (getmininginfo: {e}; Bitcoin Core 29+, allowed for the RPC user)"
                 ),
             }
         }
@@ -792,6 +820,21 @@ impl Rpc for HttpRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_say_what_to_check() {
+        assert!(Fail::Http(401).to_string().contains("rpcuser:rpcpassword"));
+        assert!(Fail::Http(403).to_string().contains("rpcallowip"));
+        assert!(Fail::Read.to_string().contains("rpcallowip"));
+        assert_eq!(
+            Fail::Answer(gbt_parse::Error::Rpc(
+                "Bitcoin Core is not connected!".into()
+            ))
+            .to_string(),
+            "the node answered: Bitcoin Core is not connected!"
+        );
+        assert!(Fail::Stale.to_string().contains("2 h"));
+    }
 
     #[test]
     fn difficulty_of_a_hash() {
