@@ -537,8 +537,16 @@ impl Task {
                     version_rolled,
                 ) {
                     Ok(Submitted::NoBlock) => {}
-                    Ok(Submitted::Accepted(hash)) => {
-                        log!(Warn, self.tag, "GBT: block {hash} accepted by the node")
+                    Ok(Submitted::Accepted {
+                        hash,
+                        difficulty,
+                        bits,
+                    }) => {
+                        log!(Warn, self.tag, "GBT: block {hash} accepted by the node");
+                        // only now a found block (banner, alert, counter)
+                        if let Some(m) = get() {
+                            m.record_found_block(self.pool as c_int, difficulty, bits);
+                        }
                     }
                     Ok(Submitted::Rejected(reason)) => {
                         log!(Error, self.tag, "GBT: block rejected by the node: {reason}")
@@ -801,7 +809,7 @@ impl Ctx {
             log!(Error, t.tag, "GBT: not a payout address: '{address}'");
             return;
         };
-        *lock(session) = GbtSession::new(payout, gbt_extranonce1(t.pool));
+        lock(session).renew(payout, gbt_extranonce1(t.pool));
         let (ip, port) = lock(node).clone();
         let Some(mut rpc) = gbt_client::HttpRpc::new(&ip, port, password.to_bytes()) else {
             return;
@@ -1655,6 +1663,14 @@ impl Manager {
     }
 
     pub fn check_found_block(&self, pool: c_int, diff: f64, nbits: u32, job_id: &[u8]) {
+        // solo mining: a block is found when the node accepted it (in the
+        // GBT submit), not when a share meets the target
+        if self
+            .task((pool & 1) as usize)
+            .is_some_and(|t| lock(&t.config).is_gbt())
+        {
+            return;
+        }
         // a share beating another chain's (low) difficulty is no block of
         // the pool's chain
         if diff >= crate::pool::coinbase::network_difficulty(nbits) {
@@ -1672,6 +1688,11 @@ impl Manager {
                 return;
             }
         }
+        self.record_found_block(pool, diff, nbits);
+    }
+
+    /// A found block: the counters, the last block, the alert.
+    fn record_found_block(&self, pool: c_int, diff: f64, nbits: u32) {
         let ev = self.stats.found_block(diff, nbits);
         if !ev.found_block {
             return;

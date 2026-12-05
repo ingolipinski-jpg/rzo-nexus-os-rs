@@ -269,6 +269,10 @@ pub struct Session {
     next_id: u32,
     tip: Option<[u8; 32]>,
     fetched_ms: Option<u64>,
+    /// the tip the node was stuck at (`STALE_MS`); kept across connections,
+    /// so a stuck node gives no work and the failover takes over until its
+    /// tip moves
+    stale_tip: Option<[u8; 32]>,
 }
 
 impl Session {
@@ -280,7 +284,15 @@ impl Session {
             next_id: 1,
             tip: None,
             fetched_ms: None,
+            stale_tip: None,
         }
+    }
+
+    /// A new connection: everything starts over but the stuck tip.
+    pub fn renew(&mut self, payout: Vec<u8>, extranonce1: Vec<u8>) {
+        let stale_tip = self.stale_tip;
+        *self = Self::new(payout, extranonce1);
+        self.stale_tip = stale_tip;
     }
 }
 
@@ -387,6 +399,19 @@ pub fn run(
             },
         };
         hooks.node_answered();
+        // a node stuck before: no work from it until its tip moves (the
+        // connection ends, so the failover takes over)
+        {
+            let mut s = lock();
+            if let Some(stale) = s.stale_tip {
+                if stale == tip {
+                    log!(Warn, tag, "GBT: the node is still stuck at the same block");
+                    return Some(Fail::Stale);
+                }
+                s.stale_tip = None;
+                log!(Info, tag, "GBT: the node has a new block again");
+            }
+        }
         let now = hooks.now_ms();
         match tip_since {
             Some((t, since)) if t == tip => {
@@ -397,6 +422,7 @@ pub fn run(
                         "GBT: no new block from the node for {} h: stuck (no peers, a stalled sync?)",
                         STALE_MS / 3_600_000
                     );
+                    lock().stale_tip = Some(tip);
                     return Some(Fail::Stale);
                 }
             }
@@ -540,12 +566,17 @@ fn publish(
 }
 
 /// What became of a share.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Submitted {
     /// below the network target (only the pool difficulty was met)
     NoBlock,
-    /// the node took the block (its hash, display order hex)
-    Accepted(String),
+    /// the node took the block: its hash (display order hex), its
+    /// difficulty and the template's bits
+    Accepted {
+        hash: String,
+        difficulty: f64,
+        bits: u32,
+    },
     /// the node refused the block, with its reason
     Rejected(String),
     /// the job is gone (older than the templates kept) or the share fields
@@ -584,13 +615,32 @@ pub fn submit(
     let Some(block) = block else {
         return Ok(Submitted::NoBlock);
     };
+    let difficulty = hash_difficulty(&hash);
+    let bits = work.template.bits;
     let mut display = hash;
     display.reverse();
     let hash = crate::util::cutil::to_hex(&display);
     Ok(match submit_block(rpc, &block)? {
-        None => Submitted::Accepted(hash),
+        None => Submitted::Accepted {
+            hash,
+            difficulty,
+            bits,
+        },
         Some(reason) => Submitted::Rejected(reason),
     })
+}
+
+/// The difficulty of a header hash (internal order): difficulty 1's target
+/// (0xffff << 208) over the hash as a number.
+pub fn hash_difficulty(hash: &[u8; 32]) -> f64 {
+    let value = hash
+        .iter()
+        .rev()
+        .fold(0.0f64, |v, &b| v * 256.0 + f64::from(b));
+    if value == 0.0 {
+        return f64::MAX;
+    }
+    65535.0 * 2f64.powi(208) / value
 }
 
 /// `user:password` as an HTTP Basic credential (RFC 7617).
@@ -742,6 +792,20 @@ impl Rpc for HttpRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn difficulty_of_a_hash() {
+        // the hash at difficulty 1's target is difficulty 1
+        let mut h = [0u8; 32];
+        h[26] = 0xff;
+        h[27] = 0xff;
+        assert!((hash_difficulty(&h) - 1.0).abs() < 1e-9);
+        // 2^32 times smaller: 2^32
+        let mut h = [0u8; 32];
+        h[22] = 0xff;
+        h[23] = 0xff;
+        assert!((hash_difficulty(&h) / 4_294_967_296.0 - 1.0).abs() < 1e-9);
+    }
 
     #[test]
     fn body_in_chunks() {
@@ -999,6 +1063,41 @@ mod tests {
         let s = session();
         assert_eq!(run(&mut Shared(&node), &mut f, &s, c"t"), Some(Fail::Stale));
         assert_eq!(f.now, STALE_MS);
+        // a reconnect to the same stuck node fails at once, with no work
+        // (so the failover takes over)
+        let sent = node.lock().unwrap().templates_sent;
+        s.lock().unwrap().renew(vec![0x51], vec![1, 2, 3, 4]);
+        let mut again = Fake {
+            node: &node,
+            now: 0,
+            polls: 5,
+            new_block_at: None,
+            jobs: vec![],
+            contents: vec![],
+            hold_at: None,
+            answers: 0,
+        };
+        assert_eq!(
+            run(&mut Shared(&node), &mut again, &s, c"t"),
+            Some(Fail::Stale)
+        );
+        assert!(again.jobs.is_empty());
+        assert_eq!(node.lock().unwrap().templates_sent, sent);
+        // its tip moves: work again
+        node.lock().unwrap().tip += 1;
+        s.lock().unwrap().renew(vec![0x51], vec![1, 2, 3, 4]);
+        let mut back = Fake {
+            node: &node,
+            now: 0,
+            polls: 3,
+            new_block_at: None,
+            jobs: vec![],
+            contents: vec![],
+            hold_at: None,
+            answers: 0,
+        };
+        assert_eq!(run(&mut Shared(&node), &mut back, &s, c"t"), None);
+        assert_eq!(back.jobs.len(), 1);
         // a new block in time keeps it going
         let mut f = Fake {
             node: &node,
@@ -1069,7 +1168,7 @@ mod tests {
             n,
             0x2000_0000,
         );
-        assert!(matches!(r, Ok(Submitted::Accepted(_))), "{r:?}");
+        assert!(matches!(r, Ok(Submitted::Accepted { .. })), "{r:?}");
     }
 
     #[test]
@@ -1143,7 +1242,7 @@ mod tests {
             nonce,
             0x2000_0000,
         );
-        assert!(matches!(r, Ok(Submitted::Accepted(_))), "{r:?}");
+        assert!(matches!(r, Ok(Submitted::Accepted { .. })), "{r:?}");
         assert_eq!(node.lock().unwrap().submitted.len(), 1);
         // an unknown job, a wrong extranonce2 length
         assert_eq!(
