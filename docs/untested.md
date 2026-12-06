@@ -103,7 +103,9 @@ When a block is found, the firmware keeps its height, time, pool and difficulty 
 
 The user checked the banner in all themes, the Gaia layout included.
 
-Still to test: a real block with its height and the mempool.space link (the test server's coinbase is not decoded, so its height is 0).
+A block with its height: tested by Claude on the Q1373 (2026-12-06), solo mining (GBT) against a regtest node: `lastBlock` had the node's block height (179), the time, the pool and the difficulty.
+
+Still to test: a real mainnet block, and the mempool.space link checked in a browser.
 
 ## Mining pause and resume
 
@@ -144,7 +146,7 @@ With a Stratum V1 pool that gives a 2 or 3 byte extranonce2 (e.g. NiceHash), the
 
 A pool now counts as connected (failover selection, the secondary's timer) from its first `mining.notify` (SV1) or its first job (SV2), not from its first answer. Tested by Claude on the Q1373 (2026-12-01) with a fake SV1 primary that answers subscribe, configure and authorize and then closes, every 10 s: the secondary (blitzpool, SV2) took over after ~40 s and kept mining with no rejects while the primary kept retrying.
 
-Still to test: an SV2 primary without work (connected from its first job), and the primary coming back with work and taking over again (covered by a host test).
+An SV2 primary without work, tested by Claude on the Q1373 (2026-12-06) with a fake SV2 pool that opens the channel but sends no job: the secondary (blitzpool) took over after 37 s. The primary coming back with work took over again, and all 123 shares on it were valid.
 
 ## EMC2101 internal temperature below 0 °C (PR #118)
 
@@ -169,9 +171,15 @@ Tested by Claude on the Q1373 (2026-12-02):
   block (3,670,366 bytes, weight 3,990,013, coinbase = subsidy plus the
   exact fees) and the node accepted it; free heap at least 3.07 MB.
 
+Also tested by Claude on the Q1373 (2026-12-06):
+- GBT as the fallback pool: with pool 1 unreachable, the miner mined on the node;
+- GBT as pool 2 in dual mode next to an SV2 pool: both pools got work;
+- a node that answers but has no new block (an idle regtest node, the share
+  floor so high that the miner could not find a block itself): after
+  exactly 2 h the connection ended, the fallback took over 30 s later, and
+  the miner did not go back to the stuck node. When the node had a new
+  block, the miner was back on it within 30 s.
+
 Not tested:
 - a real mainnet block (the same code path as the full regtest block);
-- testnet/signet;
-- GBT as the fallback pool and as the secondary in dual mode;
-- a node that answers but has no new block for 2 h (`STALE_MS`: the
-  connection ends, reconnect or failover; host tests only).
+- testnet/signet.
