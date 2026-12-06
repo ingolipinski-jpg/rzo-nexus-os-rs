@@ -12,9 +12,10 @@ use crate::http::json::FanInfo;
 use crate::http::ota::running_partition;
 use crate::http::reply::{send_doc, send_str, set_json};
 use crate::http::sources::{
-    board, fan_settings, history_query, now_ms, pool_manager_info, reload_settings,
+    board, fan_settings, history_query, now_ms, pool_manager_info,
     small_core_count, stats, uptime_seconds, CAP_INTERNAL, CAP_SPIRAM,
 };
+use crate::http::settings_worker::{self, Job};
 use crate::idf::httpd::Request;
 use crate::idf::{EspErr, ESP_FAIL, ESP_OK};
 use crate::log::log;
@@ -249,12 +250,15 @@ pub(crate) fn reset_stats(req: &mut Request) -> EspErr {
 }
 
 pub(crate) fn patch(req: &mut Request) -> EspErr {
+    let ticket = match settings_worker::reserve(req) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
     let dual = crate::pool::manager::api::pool_mgr_is_dual();
     if crate::http::reply::apply_pool_settings(req, true, dual, c"system").is_err() {
         return ESP_FAIL;
     }
-    crate::config::nvs::request_flush();
-    req.end_chunks();
-    reload_settings();
-    ESP_OK
+    let response = req.end_chunks();
+    ticket.enqueue(Job::Reload);
+    response
 }

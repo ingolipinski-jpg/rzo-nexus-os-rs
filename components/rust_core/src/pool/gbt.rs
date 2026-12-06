@@ -443,38 +443,16 @@ impl Work {
         let t = &self.template;
         let mut h = header(t, &root, ntime, nonce);
         h[0..4].copy_from_slice(&version.to_le_bytes());
-        let hash = sha256d(&h);
-        let block =
-            meets_target(&hash, &target(t.bits)).then(|| Block::new(t, &h, &self.coinbase, &en));
+        let hash = crate::mining::sha256d_checked(&h)?;
+        let block = crate::mining::is_block_candidate(&hash, t.bits)
+            .then(|| Block::new(t, &h, &self.coinbase, &en));
         Some((hash, block))
     }
 }
 
-/// The target of `bits` as a little-endian 256-bit number.
-pub fn target(bits: u32) -> [u8; 32] {
-    let mut t = [0u8; 32];
-    let exp = (bits >> 24) as usize;
-    let mant = bits & 0x007f_ffff;
-    for i in 0..3 {
-        let byte = (mant >> (8 * i)) as u8;
-        if let Some(pos) = (exp + i).checked_sub(3) {
-            if pos < 32 {
-                t[pos] = byte;
-            }
-        }
-    }
-    t
-}
-
-/// The header hash meets the target (both little-endian 256-bit numbers).
-pub fn meets_target(hash: &[u8; 32], target: &[u8; 32]) -> bool {
-    for i in (0..32).rev() {
-        if hash[i] != target[i] {
-            return hash[i] < target[i];
-        }
-    }
-    true
-}
+// Keep the GBT helper names, but use the same validated integer target
+// implementation as the ASIC result and statistics paths.
+pub use crate::mining::{compact_target as target, meets_target};
 
 #[cfg(test)]
 mod tests {
@@ -560,10 +538,10 @@ mod tests {
 
     #[test]
     fn target_of_bits() {
-        let t = target(0x207f_ffff);
+        let t = target(0x207f_ffff).unwrap();
         assert_eq!(&t[29..32], &[0xff, 0xff, 0x7f]);
         assert!(t[..29].iter().all(|&b| b == 0));
-        let t = target(0x1d00_ffff); // difficulty 1
+        let t = target(0x1d00_ffff).unwrap(); // difficulty 1
         assert_eq!(&t[26..29], &[0xff, 0xff, 0x00]);
     }
 

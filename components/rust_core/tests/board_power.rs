@@ -36,6 +36,7 @@ struct Fake {
     p: RefParams,
     trace: String,
     state: [i32; 4],
+    rail_ok: bool,
 }
 
 impl Fake {
@@ -58,6 +59,7 @@ impl Hw for Fake {
     fn delay_ms(&mut self, ms: u32) {
         self.rec(format!("delay {ms}"));
     }
+    fn nexus_rail_ok(&mut self, _: f32) -> bool { self.rail_ok }
     fn buck_init(&mut self, phases: i32, imax: i32, ifault: f32) -> bool {
         self.rec(format!(
             "buck_init {phases} {imax} {:08x}",
@@ -165,7 +167,7 @@ fn sequences() {
         let mut f = Fake {
             p,
             trace: String::new(),
-            state: [0; 4],
+            state: [0; 4], rail_ok: true,
         };
         let v = if rev7 {
             Variant::Rev7
@@ -231,7 +233,7 @@ fn nerdaxe_sequences() {
         let mut f = Fake {
             p,
             trace: String::new(),
-            state: [0; 4],
+            state: [0; 4], rail_ok: true,
         };
         let v = [Variant::Axe, Variant::AxeGamma, Variant::AxeGaia][which as usize];
         let pr = params(&p);
@@ -283,4 +285,96 @@ fn ds4432_codes() {
     // 0.98 V: 0x82 before (about 1.43 V), now the lowest code
     assert_eq!(power::ds4432_code(0.98), 0xff);
     rec.finish();
+}
+
+fn nexus_fake() -> Fake {
+    Fake {
+        p: RefParams {
+            init_mv: 2350, asic_mv: 2300, phases: 0, imax: 90, ifault: 100.0,
+            freq: 800, count: 2, max_diff: 2048, vr_freq: 25_000,
+            min_mv: 1800, max_mv: 2600, buck_init_ok: true,
+            set_vout_ok: true, disable_ok: true, chips: 2, baud: 1_000_000,
+        },
+        trace: String::new(), state: [0; 4], rail_ok: true,
+    }
+}
+
+#[test]
+fn nexus_normal_startup_and_shutdown() {
+    let mut hw = nexus_fake();
+    let p = params(&hw.p);
+    assert!(power::init_asics(&mut hw, Variant::Nexus, &p));
+    let steps = ["reset 0", "disable", "ldo 0", "delay 250", "ldo 1", "delay 100",
+        "buck_init 0 90", "vout", "delay 500", "reset 1", "delay 250", "baud 115200", "clear",
+        "asic_init 800 2 2048 25000", "max_baud", "delay 500", "baud 1000000",
+        "clear", "delay 500", "vout", "delay 500"];
+    let lines: Vec<_> = hw.trace.lines().collect();
+    assert_eq!(lines.len(), steps.len());
+    for (got, prefix) in lines.iter().zip(steps) { assert!(got.starts_with(prefix), "{got} != {prefix}"); }
+    assert_eq!(hw.state, [1,2,1,0]);
+    power::shutdown(&mut hw, Variant::Nexus, &p.limits);
+    assert!(hw.trace.ends_with("reset 0\ndisable\nldo 0\n"));
+}
+
+#[test]
+fn nexus_rejects_wrong_count_and_allows_next_start() {
+    for count in [0,1,3,4] {
+        let mut hw = nexus_fake();
+        hw.p.chips = count;
+        let p = params(&hw.p);
+        assert!(!power::init_asics(&mut hw, Variant::Nexus, &p));
+        assert!(!hw.trace.contains("max_baud"));
+        assert!(hw.trace.ends_with("reset 0\ndisable\nldo 0\n"));
+        assert_eq!(hw.state[2], 0);
+        hw.p.chips = 2;
+        assert!(power::init_asics(&mut hw, Variant::Nexus, &p));
+        assert_eq!(hw.state[2], 1);
+    }
+}
+
+#[test]
+fn nexus_regulator_failure_uses_normal_shutdown() {
+    for stage in 0..3 {
+        let mut hw = nexus_fake();
+        match stage { 0 => hw.p.disable_ok = false, 1 => hw.p.buck_init_ok = false,
+            _ => hw.p.set_vout_ok = false }
+        let p = params(&hw.p);
+        assert!(!power::init_asics(&mut hw, Variant::Nexus, &p));
+        assert!(!hw.trace.contains("reset 1"));
+        assert!(hw.trace.ends_with("reset 0\ndisable\nldo 0\n"));
+        assert_eq!(hw.state[2], 0);
+    }
+}
+
+#[test]
+fn nexus_voltage_updates_use_total_rail() {
+    let mut hw = nexus_fake();
+    let p = params(&hw.p);
+    assert!(power::set_voltage(&mut hw, Variant::Nexus, 2.35, &p.limits));
+    assert_eq!(hw.trace, format!("vout {:08x}\n", 2.35f32.to_bits()));
+    assert!(!power::set_voltage(&mut hw, Variant::Nexus, 1.35, &p.limits));
+    assert!(power::set_voltage(&mut hw, Variant::Nexus, 0.0, &p.limits));
+}
+
+#[test]
+fn nexus_failed_measured_rail_prevents_reset_release() {
+    let mut hw = nexus_fake();
+    hw.rail_ok = false;
+    let p = params(&hw.p);
+    assert!(!power::init_asics(&mut hw, Variant::Nexus, &p));
+    assert!(!hw.trace.contains("reset 1"));
+    assert!(hw.trace.ends_with("reset 0\ndisable\nldo 0\n"));
+    hw.rail_ok = true;
+    assert!(power::init_asics(&mut hw, Variant::Nexus, &p));
+}
+
+#[test]
+fn nexus_failed_initial_off_still_attempts_every_shutdown_action() {
+    let mut hw = nexus_fake();
+    hw.p.disable_ok = false;
+    let p = params(&hw.p);
+    assert!(!power::init_asics(&mut hw, Variant::Nexus, &p));
+    assert_eq!(hw.trace, "reset 0\ndisable\nldo 0\nreset 0\ndisable\nldo 0\n");
+    assert_eq!(hw.state[2], 0);
+    assert!(!hw.trace.contains("ldo 1"));
 }

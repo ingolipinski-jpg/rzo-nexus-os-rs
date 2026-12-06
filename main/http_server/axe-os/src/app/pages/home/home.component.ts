@@ -21,6 +21,7 @@ import { map,
 import { HashSuffixPipe } from '../../pipes/hash-suffix.pipe';
 import { OtpAuthService } from '../../services/otp-auth.service';
 import { SystemService } from '../../services/system.service';
+import { DeviceIdentityService } from '../../services/device-identity.service';
 import { IDashboardV2, IDashboardV2BlockHeader, IDashboardV2Pool, IDashboardV2LastBlock } from '../../models/IDashboardV2';
 import { Chart } from 'chart.js';  // Import Chart.js
 import { registerHomeChartPlugins } from './plugins';
@@ -106,6 +107,7 @@ import { maxAsicTemp,
 })
 
 export class HomeComponent implements AfterViewChecked, OnInit, OnDestroy {
+  public readonly deviceIdentity$ = inject(DeviceIdentityService).identity$;
   /** the board's hardware protection error as text ('' if none) */
   public hardwareError = hardwareBoardError;
   /** the hint for that error (translation key) */
@@ -243,6 +245,14 @@ export class HomeComponent implements AfterViewChecked, OnInit, OnDestroy {
   public isBarMax = isBarMax;
   public isBarOver = isBarOver;
   public BAR_LIMITS = BAR_LIMITS;
+
+  public efficiencyValue(info: IDashboardV2): number | null {
+    const watts = info.power.watts;
+    const rate = info.performance.hashRate;
+    if (typeof watts !== 'number' || !Number.isFinite(watts) || watts < 0 ||
+        typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return null;
+    return watts / (rate / 1000);
+  }
 
   /**
    * Input Voltage warn-band (yellow) should be data-driven (HOME_CFG) and centralized.

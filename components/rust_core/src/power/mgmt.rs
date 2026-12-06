@@ -49,7 +49,7 @@ mod sys {
     pub fn bapi_asic_voltage_millis() -> u16 {
         0
     }
-    pub fn bapi_set_voltage(_: f32) {}
+    pub fn bapi_set_voltage(_: f32) -> bool { false }
     pub fn bapi_asic_frequency() -> u16 {
         0
     }
@@ -96,6 +96,7 @@ mod sys {
         0
     }
     pub fn bapi_set_fan_speed(_: c_int, _: f32) {}
+    pub fn bapi_nexus_fan_rotating() -> bool { true }
     pub fn bapi_fan_rpm(_: c_int) -> u16 {
         0
     }
@@ -248,6 +249,9 @@ impl Env for Board {
         sys::bapi_asic_voltage_millis()
     }
     fn set_voltage(&mut self, volts: f32) {
+        let _ = sys::bapi_set_voltage(volts);
+    }
+    fn set_voltage_checked(&mut self, volts: f32) -> bool {
         sys::bapi_set_voltage(volts)
     }
     fn asic_frequency(&mut self) -> u16 {
@@ -258,6 +262,14 @@ impl Env for Board {
     }
     fn frequency_ramping(&mut self) -> bool {
         crate::mining::asic::ramp::ramping()
+    }
+    fn frequency_command_failed(&mut self) -> bool {
+        crate::board::get().and_then(|b| b.asic_handle())
+            .is_some_and(|a| a.driver().frequency_command_failed())
+    }
+    fn frequency_commanded(&mut self, mhz: f32) -> bool {
+        crate::board::get().and_then(|b| b.asic_handle())
+            .is_some_and(|a| a.driver().frequency_commanded(mhz))
     }
     fn vr_frequency(&mut self) -> u32 {
         sys::bapi_vr_frequency()
@@ -295,10 +307,22 @@ impl Env for Board {
     fn temperature(&mut self, i: c_int) -> f32 {
         sys::bapi_temperature(i)
     }
+    fn nexus_temperature_sensors(&self) -> bool {
+        sdkconfig::BOARD == "NEXUSS1_2"
+    }
+    fn nexus_fan_rotating(&mut self) -> bool {
+        sys::bapi_nexus_fan_rotating()
+    }
     fn fan_update(&mut self, chip_temp_max: f32, vr_temp: f32, idle: bool) {
         if let Some(f) = FANS.get() {
             f.set_idle(idle);
             f.update(&mut BoardFans, chip_temp_max, vr_temp);
+        }
+    }
+    fn fan_update_with_floor(&mut self, chip_temp_max: f32, vr_temp: f32, idle: bool, floor: u16) {
+        if let Some(f) = FANS.get() {
+            f.set_idle(idle);
+            f.update_with_floor(&mut BoardFans, chip_temp_max, vr_temp, floor);
         }
     }
     fn fan_get(&mut self, ch: c_int, what: c_int) -> u16 {
@@ -337,7 +361,14 @@ impl Env for Board {
         crate::mining::hashrate::reset();
     }
     fn resume_board(&mut self) -> bool {
-        sys::bapi_resume()
+        let ok = sys::bapi_resume();
+        if ok && sdkconfig::BOARD == "NEXUSS1_2"
+            && crate::board::api::info().has_hash_counter {
+            // The boot attempt may have failed before the monitor could start.
+            // Idempotent: a normal pause/resume does not create another task.
+            crate::tasks::api::hashrate_monitor_start();
+        }
+        ok
     }
     fn clear_hardware_errors(&mut self) {
         use crate::system::error;
@@ -347,6 +378,9 @@ impl Env for Board {
             error::PSU_FAULT,
             error::IOUT_OC_FAULT,
             error::VOUT_FAULT,
+            error::TEMP_SENSOR_FAULT,
+            error::FAN_FAULT,
+            error::ASIC_FREQUENCY_FAULT,
         ] {
             crate::system::clear_error(e);
         }
@@ -364,6 +398,12 @@ pub fn fan_get(ch: c_int, what: c_int) -> u16 {
         2 => f.overheated(ch) as u16,
         _ => f.overheat_temp(ch),
     }
+}
+
+/// Called by boot with the hardware mutex already held.
+pub(crate) fn record_failed_nexus_start() {
+    TASK.get_or_init(|| PowerTask::new(false))
+        .record_failed_nexus_start(&mut Board);
 }
 
 /// The task: fan polarity and controller, then the power loop.

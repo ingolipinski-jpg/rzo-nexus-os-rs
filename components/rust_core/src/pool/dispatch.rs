@@ -142,6 +142,9 @@ pub fn handle_v1(
                 log!(Info, tag, "setup message accepted");
             } else {
                 log!(Error, tag, "setup message rejected");
+                if m.authorization_response {
+                    h.setup_failed(pool);
+                }
             }
         }
         _ => {}
@@ -227,7 +230,7 @@ pub fn parse_v1(session: &Mutex<V1Session>, line: &[u8]) -> (Message, bool) {
     let ok = session
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .parse(line, &mut m);
+        .parse_live(line, &mut m);
     crate::pool::stratum_v1::session::log_parsed(ok, &m);
     (m, ok)
 }
@@ -325,6 +328,17 @@ mod tests {
             }
         }
 
+        fn subscribe(&mut self, pool: c_int) {
+            // A real subscribe response answers an actual request. Reset for
+            // a new connection, as the connection loop does.
+            {
+                let mut s = self.session.lock().unwrap();
+                s.reset();
+                s.subscribe(b"d", b"a", b"v");
+            }
+            self.line(pool, SUBSCRIBE, 0);
+        }
+
         fn line(&mut self, pool: c_int, line: &str, now_us: u64) {
             dispatch_v1(
                 &mut self.rec,
@@ -356,7 +370,7 @@ mod tests {
     #[test]
     fn notify_sets_network_difficulty_and_creates_the_job() {
         let mut t = V1::new();
-        t.line(1, SUBSCRIBE, 0);
+        t.subscribe(1);
         // the first notify abandons the pool's old jobs
         jobs::sv2_standard(1, &old_job(), false, 0, 1);
         jobs::JOB_TABLES[0].store(jobs::build(1, 0, false, |d| d).unwrap(), 3);
@@ -373,7 +387,7 @@ mod tests {
         assert!(pool_summary(&t.stats, 1).network_difficulty > 1.0);
         // the work was replaced by v1, which needs the extranonce again
         assert!(job(1).is_none());
-        t.line(1, SUBSCRIBE, 0);
+        t.subscribe(1);
         t.line(1, &NOTIFY.replace('\n', ""), 0);
         let (pool_diff, _, job_id, en2, pool, _) = job(1).unwrap();
         assert_eq!(
@@ -396,7 +410,7 @@ mod tests {
     #[test]
     fn set_difficulty_and_version_mask_reach_the_work() {
         let mut t = V1::new();
-        t.line(0, SUBSCRIBE, 0);
+        t.subscribe(0);
         t.line(
             0,
             r#"{"id":null,"method":"mining.set_difficulty","params":[4096]}"#,
@@ -418,8 +432,7 @@ mod tests {
     #[test]
     fn subscribe_result_sets_and_stores_the_extranonce() {
         let mut t = V1::new();
-        // ID 1 without a tracked request: a setup response (subscribe shape)
-        t.line(0, SUBSCRIBE, 0);
+        t.subscribe(0);
         t.line(0, &NOTIFY.replace('\n', ""), 0);
         assert_eq!(job(0).unwrap().3, "00000001");
         t.line(
@@ -439,6 +452,7 @@ mod tests {
     #[test]
     fn invalid_subscribe_result_drops_the_connection() {
         let mut t = V1::new();
+        t.session.lock().unwrap().subscribe(b"d", b"a", b"v");
         t.line(
             0,
             r#"{"id":1,"result":[[["mining.notify","ae68"]],"08000002",99],"error":null}"#,
@@ -450,11 +464,42 @@ mod tests {
     #[test]
     fn share_results_are_counted() {
         let mut t = V1::new();
-        t.line(1, r#"{"id":10,"result":true,"error":null}"#, 5);
-        t.line(1, r#"{"id":11,"result":false,"error":[23,"low",null]}"#, 7);
+        {
+            let mut s = t.session.lock().unwrap();
+            s.submit(b"u", b"j", b"00", 1, 2, 0);
+            s.submit(b"u", b"j", b"00", 1, 3, 0);
+        }
+        t.line(1, r#"{"id":1,"result":true,"error":null}"#, 5);
+        t.line(1, r#"{"id":2,"result":false,"error":[23,"low",null]}"#, 7);
         let s = pool_summary(&t.stats, 1);
         assert_eq!((s.accepted, s.rejected), (1, 1));
         assert!(t.rec.calls.is_empty());
+    }
+
+    #[test]
+    fn live_share_responses_are_counted_only_once() {
+        let mut t = V1::new();
+        t.session.lock().unwrap().submit(b"u", b"j", b"00", 1, 2, 0);
+        t.line(0, r#"{"id":1,"result":true,"error":null}"#, 5);
+        t.line(0, r#"{"id":1,"result":true,"error":null}"#, 6);
+        t.line(0, r#"{"id":77,"result":false,"error":null}"#, 7);
+        let s = pool_summary(&t.stats, 0);
+        assert_eq!((s.accepted, s.rejected), (1, 0));
+        assert!(t.rec.calls.is_empty());
+    }
+
+    #[test]
+    fn rejected_authorize_reconnects_but_optional_setup_does_not() {
+        let mut t = V1::new();
+        {
+            let mut s = t.session.lock().unwrap();
+            s.authorize(b"u", b"p");
+            s.extranonce_subscribe();
+        }
+        t.line(0, r#"{"id":2,"result":false,"error":null}"#, 1);
+        assert!(t.rec.calls.is_empty());
+        t.line(0, r#"{"id":1,"result":false,"error":null}"#, 2);
+        assert_eq!(t.rec.calls, ["setup_failed 0"]);
     }
 
     struct V2 {

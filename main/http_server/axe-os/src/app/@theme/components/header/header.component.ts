@@ -2,6 +2,7 @@ import { Component, OnDestroy, OnInit, TemplateRef, inject } from '@angular/core
 import { NbDialogService, NbMediaBreakpointsService, NbMenuService, NbSidebarService, NbThemeService } from '@nebular/theme';
 import { LayoutService } from '../../../@core/utils.ts';
 import { SystemService } from '../../../services/system.service';
+import { DeviceIdentityService } from '../../../services/device-identity.service';
 import { OtpAuthService } from '../../../services/otp-auth.service';
 import { TranslateService } from '@ngx-translate/core';
 import { map, switchMap, takeUntil } from 'rxjs/operators';
@@ -25,7 +26,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
   private sidebarState: 'expanded' | 'compact' | 'collapsed' = 'expanded';
 
   themes = [
-    { value: 'cosmic',    name: 'Default' },
+    { value: 'cosmic',    name: 'Cosmic' },
     { value: 'default',   name: 'Light' },
     { value: 'dark',      name: 'Dark' },
     { value: 'gaia', name: 'Gaia' },
@@ -52,6 +53,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     private layoutService: LayoutService,
     private breakpointService: NbMediaBreakpointsService,
     private infoService: SystemService,
+    private identity: DeviceIdentityService,
     private dialogService: NbDialogService
   ) {
     this.setPlaceholderLogo();
@@ -91,16 +93,25 @@ export class HeaderComponent implements OnInit, OnDestroy {
     }
 
     // 2) Always load backend info (device name/model + default theme)
-    this.infoService.getIdentifyV2().subscribe(info => {
+    // Theme controls remain usable while identity is being recovered.
+    this.bootstrapping = false;
+    this.identity.identity$.pipe(takeUntil(this.destroy$)).subscribe(info => {
       if (info?.deviceModel) {
         // Replace gamma symbol with "Gamma" to match asset filenames if needed
         this.deviceModel = String(info.deviceModel).replace('γ', 'Gamma');
         this.logoBaseName = String(info.deviceModel).trim();
       }
 
+      const savedTheme = localStorage.getItem('selectedTheme');
+      const migrateNexusTheme = this.deviceModel === 'NexusS1_2' && localStorage.getItem('rzoCosmicAP84') !== '1';
+      if (migrateNexusTheme) {
+        if (!savedTheme || savedTheme === 'gaia' || savedTheme === 'gaia-dark') this.applyTheme('cosmic');
+        localStorage.setItem('rzoCosmicAP84', '1');
+      }
+
       // Prefer backend default theme if no valid saved theme is present
       const backendTheme = info?.defaultTheme ?? '';
-      if ((!savedTheme || !this.isThemeValid(savedTheme)) && this.isThemeValid(backendTheme)) {
+      if (!migrateNexusTheme && (!savedTheme || !this.isThemeValid(savedTheme)) && this.isThemeValid(backendTheme)) {
         this.applyTheme(backendTheme);
       } else if (!savedTheme) {
         // 3) Final fallback
@@ -110,17 +121,9 @@ export class HeaderComponent implements OnInit, OnDestroy {
       // Finalize bootstrap: now we can safely set logo and persist theme (once)
       this.bootstrapping = false;
       this.updateLogo();
-      if (!savedTheme) {
+      if (!savedTheme || migrateNexusTheme) {
         this.saveThemeToLocalStorage(this.currentTheme);
       }
-    }, _err => {
-      // Backend not responding, use fallback theme and try legacy logo scheme
-      if (!savedTheme) {
-        this.applyTheme('cosmic');
-      }
-      this.bootstrapping = false;
-      this.updateLogo();
-      if (!savedTheme) this.saveThemeToLocalStorage(this.currentTheme);
     });
   }
 
@@ -215,6 +218,11 @@ export class HeaderComponent implements OnInit, OnDestroy {
       return;
     }
 
+    if (this.deviceModel === 'NexusS1_2') {
+      this.logoBaseName = 'RZO Nexus OS';
+      this.logoFailed = true; // text branding; no Nexus logo asset in either export
+      return;
+    }
     this.logoFailed = false;
     // Choose logo variant based on theme ("default" is the light theme in Nebular).
     const logoVariant = this.currentTheme === 'default' ? 'light' : 'dark';

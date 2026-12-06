@@ -30,6 +30,9 @@ pub mod error {
     pub const IOUT_OC_FAULT: c_int = 4;
     pub const VOUT_FAULT: c_int = 5;
     pub const COINBASE_VERIFY_FAULT: c_int = 6;
+    pub const TEMP_SENSOR_FAULT: c_int = 7;
+    pub const FAN_FAULT: c_int = 8;
+    pub const ASIC_FREQUENCY_FAULT: c_int = 9;
 }
 
 /// `Board::errorToStr()`
@@ -42,6 +45,9 @@ pub fn error_text(e: c_int) -> &'static CStr {
         error::IOUT_OC_FAULT => c"CURRENT PROTECTION",
         error::VOUT_FAULT => c"VOLTAGE PROTECTION",
         error::COINBASE_VERIFY_FAULT => c"VERIFY FAILED",
+        error::TEMP_SENSOR_FAULT => c"TEMPERATURE SENSOR FAULT",
+        error::FAN_FAULT => c"FAN TACH FAULT",
+        error::ASIC_FREQUENCY_FAULT => c"ASIC FREQUENCY FAULT",
         _ => c"INVALID ERROR",
     }
 }

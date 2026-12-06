@@ -75,7 +75,7 @@ export class HomeGaiaComponent extends HomeComponent {
   // ── NEROQ+ dashboard helpers (gaia) ────────────────────────────────────────
   public clamp100(n: number): number { return Math.max(0, Math.min(100, Number(n) || 0)); }
   public pctOf(a: number, b: number): number { const d = Number(b) || 0; return d ? (Number(a) / d) * 100 : 0; }
-  public effLabel(j: number): string { const v = Number(j) || 0; if (v <= 0) return '—'; if (v < 25) return 'Good'; if (v < 40) return 'Fair'; return 'High'; }
+  public effLabel(j: number | null): string { const v = Number(j) || 0; if (v <= 0) return '—'; if (v < 25) return 'Good'; if (v < 40) return 'Fair'; return 'High'; }
 
   // SVG sparklines: deterministic gentle waves (no jitter on change-detection).
   // `seed` varies the shape per metric; width/height match the SVG viewBox.

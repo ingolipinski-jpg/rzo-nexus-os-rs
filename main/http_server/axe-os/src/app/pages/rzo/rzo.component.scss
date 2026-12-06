@@ -1,0 +1,9 @@
+.panels {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem;margin:1rem 0;}
+nb-card {min-width:0;}
+dl {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.35rem .8rem;margin:0;}
+dt,dd {margin:0;overflow-wrap:anywhere;} dd {font-variant-numeric:tabular-nums;text-align:right;}
+fieldset {min-width:0;border:1px solid currentColor;border-radius:.4rem;padding:.75rem;margin:.75rem 0;}
+label {display:block;margin:.45rem 0;} input:not([type=checkbox]),select,textarea {display:block;width:100%;max-width:100%;padding:.35rem;box-sizing:border-box; color:inherit;background:transparent;border:1px solid currentColor;border-radius:.25rem;}
+select option {color:#111;background:#fff;} button {margin:.4rem 0;} textarea {font-family:monospace;}
+.rzo-toolbar {display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-bottom:1rem;}
+.rzo-note {font-size:.8rem;margin:.75rem 0 0;opacity:.85;}

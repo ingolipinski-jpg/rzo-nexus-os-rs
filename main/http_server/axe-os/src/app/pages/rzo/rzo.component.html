@@ -1,0 +1,23 @@
+<nb-card>
+  <nb-card-header>RZO Nexus OS · {{ 'RZO.DIAGNOSTICS' | translate }}</nb-card-header>
+  <nb-card-body>
+    <div class="rzo-toolbar">
+      <button nbButton status="primary" (click)="refresh()" [disabled]="busy">{{ 'RZO.REFRESH' | translate }}</button>
+      <a nbButton appearance="outline" routerLink="/pages/settings">{{ 'NAVIGATION.SETTINGS' | translate }}</a>
+      <a nbButton appearance="outline" routerLink="/pages/system">{{ 'NAVIGATION.SYSTEM' | translate }}</a>
+      <a nbButton appearance="outline" routerLink="/pages/influxdb">InfluxDB</a>
+    </div>
+    <p role="status" aria-live="polite">{{ status | translate }}<ng-container *ngIf="sampledAt"> · {{ sampledAt | date:'mediumTime' }}</ng-container></p>
+    <p>{{ 'RZO.SNAPSHOT_NOTE' | translate }}</p>
+  </nb-card-body>
+</nb-card>
+<div class="panels">
+  <nb-card *ngFor="let p of panels.concat(hardwarePanels)">
+    <nb-card-header>{{ p.title | translate }}<ng-container *ngIf="p.index"> {{ p.index }}</ng-container></nb-card-header>
+    <nb-card-body><dl><ng-container *ngFor="let r of p.rows"><dt>{{ r.label | translate }}</dt><dd>{{ r.translateValue ? (r.value | translate) : r.value }}</dd></ng-container></dl>
+      <p *ngIf="p.title === 'RZO.LAST_BLOCK'" class="rzo-note">{{ 'RZO.BLOCK_NOTE' | translate }}</p>
+      <p *ngIf="p.title === 'RZO.ASIC' || p.title === 'RZO.SENSORS'" class="rzo-note">{{ 'RZO.SENSOR_NOTE' | translate }}</p>
+      <p *ngIf="p.title === 'RZO.POWER'" class="rzo-note">{{ 'RZO.POWER_NOTE' | translate }}</p>
+    </nb-card-body>
+  </nb-card>
+</div>

@@ -68,4 +68,6 @@ pub struct Message {
     pub new_difficulty: u32,
     pub version_mask: u32,
     pub response_success: bool,
+    /// Distinguish mandatory authorization from optional setup extensions.
+    pub authorization_response: bool,
 }

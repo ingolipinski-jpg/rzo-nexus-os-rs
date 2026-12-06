@@ -146,8 +146,9 @@ fn parse_response(doc: &Json, request: Option<Request>, message: &mut Message) -
                 None => false,
             }
         }
-        Some(Request::Authorize | Request::SuggestDifficulty | Request::ExtranonceSubscribe) => {
+        Some(kind @ (Request::Authorize | Request::SuggestDifficulty | Request::ExtranonceSubscribe)) => {
             message.method = method::STRATUM_RESULT_SETUP;
+            message.authorization_response = kind == Request::Authorize;
             message.response_success = parse_result(doc);
             true
         }

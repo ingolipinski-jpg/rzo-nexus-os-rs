@@ -1,5 +1,12 @@
+<nb-card *ngIf="settingsError || settingsWriteUnconfirmed" status="warning">
+    <nb-card-body>
+        <p>{{ (settingsWriteUnconfirmed ? 'RZO.SETTINGS_UNCONFIRMED' : 'RZO.SETTINGS_LOAD_ERROR') | translate }}</p>
+        <p *ngIf="settingsError && settingsErrorDetail"><code>{{ settingsErrorDetail }}</code></p>
+        <button nbButton type="button" (click)="loadSettings()" [disabled]="loadingSettings || saving">{{ 'RZO.REFRESH' | translate }}</button>
+    </nb-card-body>
+</nb-card>
 <ng-template #loading>
-    <h4>{{ 'COMMON.LOADING' | translate }}</h4>
+    <h4 *ngIf="loadingSettings">{{ 'COMMON.LOADING' | translate }}</h4>
 </ng-template>
 
 <ng-container *ngIf="form != null; else loading">
@@ -56,17 +63,15 @@
                         <label for="frequency" class="form-label">{{ 'SETTINGS.FREQUENCY' | translate }}:</label>
                         <div class="form-control-wrapper">
                             <nb-select formControlName="frequency" [ngClass]="{'unsafe-setting': isFrequencyTooHigh()}">
-                                <nb-option *ngFor="let option of frequencyOptions" [value]="option.value">{{ option.name
-                                    }}</nb-option>
+                                <nb-option *ngFor="let option of frequencyOptions" [value]="option.value"><ng-container *ngIf="deviceModel === 'NexusS1_2'; else legacyOption">{{ option.value }} MHz<ng-container *ngIf="option.value === defaultFrequency"> ({{ 'SETTINGS.DEFAULT' | translate }})</ng-container><ng-container *ngIf="ecoFrequency > 0 && option.value === ecoFrequency && option.value !== defaultFrequency"> (Eco)</ng-container></ng-container><ng-template #legacyOption>{{ option.name }}</ng-template></nb-option>
                             </nb-select>
                         </div>
                     </div>
                     <div class="form-row">
-                        <label for="coreVoltage" class="form-label">{{ 'SETTINGS.CORE_VOLTAGE' | translate }}:</label>
+                        <label for="coreVoltage" class="form-label">{{ (deviceModel === 'NexusS1_2' ? 'RZO.RAIL_VOLTAGE' : 'SETTINGS.CORE_VOLTAGE') | translate }}:</label>
                         <div class="form-control-wrapper">
                             <nb-select formControlName="coreVoltage" [ngClass]="{'unsafe-setting': isVoltageTooHigh()}">
-                                <nb-option *ngFor="let option of voltageOptions" [value]="option.value">{{ option.name
-                                    }}</nb-option>
+                                <nb-option *ngFor="let option of voltageOptions" [value]="option.value"><ng-container *ngIf="deviceModel === 'NexusS1_2'; else legacyOption">{{ option.value }} mV<ng-container *ngIf="option.value === defaultCoreVoltage"> ({{ 'SETTINGS.DEFAULT' | translate }})</ng-container><ng-container *ngIf="ecoCoreVoltage > 0 && option.value === ecoCoreVoltage && option.value !== defaultCoreVoltage"> (Eco)</ng-container></ng-container><ng-template #legacyOption>{{ option.name }}</ng-template></nb-option>
                             </nb-select>
                         </div>
                     </div>
@@ -81,7 +86,7 @@
                         </div>
                     </div>
                     <div class="form-row">
-                        <label for="coreVoltage" class="form-label">{{ 'SETTINGS.CORE_VOLTAGE' | translate }}:</label>
+                        <label for="coreVoltage" class="form-label">{{ (deviceModel === 'NexusS1_2' ? 'RZO.RAIL_VOLTAGE' : 'SETTINGS.CORE_VOLTAGE') | translate }}:</label>
                         <div class="form-control-wrapper">
                             <input (input)="checkVoltageLimit()" [ngClass]="{'unsafe-setting': isVoltageTooHigh()}"
                                 nbInput id="coreVoltage" formControlName="coreVoltage" type="number" />
@@ -617,6 +622,30 @@
                                formControlName="autoScreenOffTimeout" />
                     </div>
                 </div>
+                <ng-container *ngIf="hasArgb">
+                    <h6>RZO · ARGB</h6>
+                    <div class="form-row"><nb-checkbox formControlName="argbEnabled">ARGB</nb-checkbox></div>
+                    <div class="form-row"><label class="form-label">Effect</label><div class="form-control-wrapper">
+                        <nb-select formControlName="argbEffect">
+                            <nb-option [value]="0">Static</nb-option><nb-option [value]="1">Breathing</nb-option>
+                            <nb-option [value]="2">Rainbow</nb-option><nb-option [value]="3">Chase</nb-option>
+                        </nb-select>
+                    </div></div>
+                    <div class="form-row"><label class="form-label">RGB (0–255)</label><div class="form-control-wrapper">
+                        <input nbInput type="number" min="0" max="255" step="1" formControlName="argbRed" aria-label="Red" />
+                        <input nbInput type="number" min="0" max="255" step="1" formControlName="argbGreen" aria-label="Green" />
+                        <input nbInput type="number" min="0" max="255" step="1" formControlName="argbBlue" aria-label="Blue" />
+                    </div></div>
+                    <div class="form-row"><label class="form-label">Brightness (%)</label><div class="form-control-wrapper">
+                        <input nbInput type="number" min="0" max="100" step="1" formControlName="argbBrightness" />
+                    </div></div>
+                    <div class="form-row"><label class="form-label">Cycle (ms)</label><div class="form-control-wrapper">
+                        <input nbInput type="number" min="300" max="8000" step="1" formControlName="argbCycle" />
+                    </div></div>
+                    <div class="form-row"><label class="form-label">LED count</label><div class="form-control-wrapper">
+                        <input nbInput type="number" min="6" max="12" step="1" formControlName="argbLedCount" />
+                    </div></div>
+                </ng-container>
                 <div class="form-row">
                     <nb-checkbox formControlName="customMempoolEnabled">{{ 'MISC.CUSTOM_MEMPOOL' | translate }}</nb-checkbox>
                 </div>
@@ -641,13 +670,13 @@
         <div class="d-flex align-items-center justify-content-between mt-2">
             <div>
                 <div class="d-flex align-items-center justify-content-between mt-2">
-                    <button nbButton size="small" [disabled]="form.invalid" (click)="confirmSave(warningDialog)"
+                    <button nbButton type="button" size="small" [disabled]="form.invalid || saving || loadingSettings || settingsError || settingsWriteUnconfirmed" (click)="confirmSave(warningDialog)"
                         status="danger">
                         {{ 'COMMON.SAVE' | translate }}
                     </button>
                 </div>
             </div>
-            <div><button nbButton size="small" (click)="restart()" status="danger">{{
+            <div><button nbButton type="button" size="small" [disabled]="saving || loadingSettings || settingsWriteUnconfirmed" (click)="restart()" status="danger">{{
                     'SYSTEM.RESTART' | translate }}</button>
             </div>
 

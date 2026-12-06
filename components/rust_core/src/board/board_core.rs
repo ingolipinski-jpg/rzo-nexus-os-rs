@@ -95,6 +95,18 @@ pub fn pmbus_fault(byte: u8, iout: u8, vout: u8, input: u8, temp: u8) -> (c_int,
     (e, status)
 }
 
+/// Nexus TPS546 status when the rail is expected to be energized. Use the
+/// same decision during startup and mining. A partial read failure, OFF or
+/// CML is not a successful power-on, even if voltage telemetry looks valid.
+pub fn nexus_pmbus_fault(byte: u8, iout: u8, vout: u8, input: u8, temp: u8) -> (c_int, u32) {
+    let (fault, status) = pmbus_fault(byte, iout, vout, input, temp);
+    if [byte, iout, vout, input, temp].contains(&0xff) || byte & 0x42 != 0 {
+        (error::PSU_FAULT, status)
+    } else {
+        (fault, status)
+    }
+}
+
 /// The ASIC chip temperatures.
 pub struct ChipTemps(Mutex<Vec<f32>>);
 

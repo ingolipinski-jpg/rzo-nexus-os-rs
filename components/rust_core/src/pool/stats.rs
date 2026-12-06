@@ -165,12 +165,12 @@ impl PoolStats {
         }
     }
 
-    /// A nonce above the network difficulty is a block.
-    pub fn found_block(&mut self, difficulty: f64, nbits: u32) -> Event {
-        let network = network_difficulty(nbits);
-        if difficulty <= network {
+    /// Count a locally verified proof-of-work candidate, not a node acceptance.
+    pub fn found_block(&mut self, hash: &[u8; 32], nbits: u32) -> Event {
+        if !crate::mining::is_block_candidate(hash, nbits) {
             return Event::default();
         }
+        let network = network_difficulty(nbits);
         self.s.found_blocks += 1;
         self.s.total_found_blocks += 1;
         Event {
@@ -307,8 +307,8 @@ impl Handle {
         self.with(|s| s.best_diff(pool, difficulty, nbits))
     }
 
-    pub fn found_block(&self, difficulty: f64, nbits: u32) -> Event {
-        self.with(|s| s.found_block(difficulty, nbits))
+    pub fn found_block(&self, hash: &[u8; 32], nbits: u32) -> Event {
+        self.with(|s| s.found_block(hash, nbits))
     }
 
     pub fn reset_pool(&self, pool: i32) {
@@ -439,7 +439,7 @@ mod tests {
     fn mode_switch_restarts_the_session_counters() {
         let mut p = PoolStats::new(Mode::Failover, 5000, 2);
         p.share_result(0, true, 7);
-        p.found_block(1e12, NBITS);
+        p.found_block(&[0xff; 32], NBITS);
         let found = p.stats().found_blocks;
         p.set_balance(70);
         p.set_mode(Mode::Failover); // unchanged: nothing reset
@@ -483,8 +483,11 @@ mod tests {
         assert!(e.new_total_best && e.total_best == 6000);
         // out-of-range pool: nothing, like the former range check
         assert_eq!(p.best_diff(7, 1e9, NBITS), Event::default());
-        assert!(!p.found_block(1e9, NBITS).found_block);
-        let e = p.found_block(1e20, NBITS);
+        let target = crate::mining::compact_target(NBITS).unwrap();
+        let mut above = target;
+        above[0] = 1;
+        assert!(!p.found_block(&above, NBITS).found_block);
+        let e = p.found_block(&target, NBITS);
         assert!(e.found_block && e.total_found_blocks == 2);
         assert_eq!(p.stats().found_blocks, 1);
         p.reset_session();

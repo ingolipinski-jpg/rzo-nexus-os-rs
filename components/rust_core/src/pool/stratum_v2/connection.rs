@@ -11,7 +11,7 @@
 use std::sync::Mutex;
 
 use super::protocol::{self as p, FrameHeader};
-use super::session::{Session, MIN_EXTRANONCE_SIZE};
+use super::session::{Session, MIN_EXTRANONCE_SIZE, OPEN_REQUEST_ID};
 use crate::log::log;
 
 const TAG: &core::ffi::CStr = c"stratum_v2";
@@ -33,7 +33,6 @@ const SETUP_FLAGS_REQUIRES_VERSION_ROLLING: u32 = 1 << 2;
 const SETUP_FLAGS_REQUIRES_STANDARD_JOBS: u32 = 1 << 0;
 /// What OpenChannel announces; the pool sets the real difficulty.
 const NOMINAL_HASH_RATE: f32 = 1e12;
-const REQUEST_ID: u32 = 1;
 
 /// Waiting for the next frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,13 +165,13 @@ pub fn run(
     );
     let frame = if setup.extended {
         p::open_extended_mining_channel(
-            REQUEST_ID,
+            OPEN_REQUEST_ID,
             setup.user,
             NOMINAL_HASH_RATE,
             MIN_EXTRANONCE_SIZE,
         )
     } else {
-        p::open_standard_mining_channel(REQUEST_ID, setup.user, NOMINAL_HASH_RATE)
+        p::open_standard_mining_channel(OPEN_REQUEST_ID, setup.user, NOMINAL_HASH_RATE)
     };
     let ok = exchange(io, &mut buf, Some(frame), "OpenChannel")
         .is_some_and(|(msg_type, len)| lock().open_channel_success(msg_type, &buf[..len]));

@@ -226,6 +226,18 @@ pub fn init(single_fan: bool, overheat_default: u16) {
         migrate_from_legacy(&nvs, single_fan, overheat_default);
         config::mark_dirty();
     }
+    // Nexus-only extension: preserve original per-key ARGB settings even
+    // when an older Rust JSON document already exists. Never overwrite JSON.
+    if crate::config::sdkconfig::BOARD == "NEXUSS1_2" {
+        for key in [c"argb_en", c"argb_fx", c"argb_r", c"argb_g", c"argb_b",
+                    c"argb_bri", c"argb_cyc", c"argb_n"] {
+            if !config::has(key.to_bytes()) {
+                if let Some(v) = nvs.get_u16(key) {
+                    config::set(key.to_bytes(), Json::Num(Num::U(v as u64)));
+                }
+            }
+        }
+    }
     drop(nvs);
     // during boot, before the flush task runs
     flush_sync();

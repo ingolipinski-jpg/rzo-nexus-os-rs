@@ -1,7 +1,7 @@
 import { HttpErrorResponse, HttpEventType } from '@angular/common/http';
 import { Component, OnInit, OnDestroy } from '@angular/core';
 import { FormControl } from '@angular/forms';
-import { combineLatest, map, Observable, catchError, of, shareReplay, startWith, Subscription, interval } from 'rxjs';
+import { combineLatest, map, Observable, catchError, of, shareReplay, startWith, Subscription, interval, ReplaySubject } from 'rxjs';
 import { switchMap, tap, take } from 'rxjs/operators';
 import { GithubUpdateService, UpdateStatus, VersionComparison, GithubRelease } from '../../services/github-update.service';
 import { LoadingService } from '../../services/loading.service';
@@ -40,7 +40,9 @@ export class SettingsComponent implements OnInit, OnDestroy {
   public selectedFirmwareFile: File | null = null;
   public selectedWebsiteFile: File | null = null;
 
-  public info$: Observable<ISettingsV2>;
+  private readonly settingsLoaded$ = new ReplaySubject<ISettingsV2>(1);
+  public readonly info$ = this.settingsLoaded$.asObservable();
+  private checkedUpdateStatus = false;
 
   public isWebsiteUploading = false;
   public isFirmwareUploading = false;
@@ -81,41 +83,34 @@ export class SettingsComponent implements OnInit, OnDestroy {
     private githubUpdateService: GithubUpdateService,
     private translate: TranslateService,
     private otpAuth: OtpAuthService,
-  ) {
-    this.info$ = this.systemService.getSettingsV2().pipe(
-      shareReplay({ refCount: true, bufferSize: 1 })
-    );
+  ) { }
+
+  // The edit form owns the settings GET. Reuse its successful response rather
+  // than opening competing HTTP sessions on the miner.
+  public onSettingsLoaded(info: ISettingsV2): void {
+    this.currentVersion = info.version;
+    this.currentWebVersion = this.getAppVersion();
+    this.deviceModel = info.deviceModel;
+    this.asicModel = info.asicModel;
+    this.otpEnabled = !!info.otp;
+    this.normalizedModel = this.normalizeModel(this.deviceModel);
+    this.expectedFileName = this.deviceModel === "NexusS1_2" ? "esp-miner-nexus.rzo" : `esp-miner-${this.normalizedModel}.bin`;
+    this.updateVersionStatus();
+    this.settingsLoaded$.next(info);
+    if (!this.checkedUpdateStatus && this.deviceModel !== "NexusS1_2") {
+      this.checkedUpdateStatus = true;
+      this.checkUpdateStatus();
+    }
   }
 
   ngOnInit() {
-    this.info$.pipe(this.loadingService.lockUIUntilComplete())
-      .subscribe(info => {
-        this.currentVersion = info.version;
-        this.currentWebVersion = this.getAppVersion();
-        //this.deviceModel = "NerdQAxe++";
-        this.deviceModel = info.deviceModel;
-        this.asicModel = info.asicModel;
-        this.otpEnabled = !!info.otp;
-
-        // Replace 'γ' with 'Gamma' if present and remove spaces
-        // Keep special characters like + as GitHub releases use them
-        this.normalizedModel = this.normalizeModel(this.deviceModel)
-        this.expectedFileName = `esp-miner-${this.normalizedModel}.bin`;
-
-        console.log('Device model from API:', this.deviceModel);
-        console.log('Expected filename:', this.expectedFileName);
-
-        // Update version status after we have both current version and latest release
-        this.updateVersionStatus();
-      });
-
     // Build releases$ AFTER info$ is available, and filter by asset existence
     this.releases$ = combineLatest([
       this.includePrereleasesCtrl.valueChanges.pipe(startWith(this.includePrereleasesCtrl.value)),
       this.info$
     ]).pipe(
-      switchMap(([include]) =>
-        this.githubUpdateService.getReleases(include).pipe(
+      switchMap(([include, info]) =>
+        info.deviceModel === "NexusS1_2" ? of([] as GithubRelease[]) : this.githubUpdateService.getReleases(include).pipe(
           map(list =>
             (list ?? []).filter(r =>
               r.assets?.some(a => a.name === this.buildFactoryNameFor(r))
@@ -134,8 +129,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
       shareReplay({ refCount: true, bufferSize: 1 })
     );
 
-
-    this.checkUpdateStatus();
   }
 
   private normalizeModel(model) {
@@ -143,6 +136,8 @@ export class SettingsComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy() {
+    this.settingsLoaded$.complete();
+    this.stopUpdatePolling();
     // Clear reboot check interval
     if (this.rebootCheckInterval) {
       clearInterval(this.rebootCheckInterval);
@@ -469,6 +464,7 @@ export class SettingsComponent implements OnInit, OnDestroy {
             this.startUpdatePolling();
           }
         },
+        error: () => { /* status unavailable; settings remain usable */ },
       });
   }
 

@@ -267,6 +267,14 @@ pub fn smbus_read_block(addr: u8, command: u8, out: &mut [u8]) -> EspErr {
     let n = out.len();
     let err = register_read(addr, command, &mut buf[..n + 1]);
     if err == ESP_OK {
+        // The TPS546 device ID has a fixed six-byte payload. Do not accept
+        // a padded/truncated ID, or change variable-length MFR reads.
+        if addr == crate::drivers::tps546::ADDR
+            && command == crate::drivers::tps546::cmd::IC_DEVICE_ID
+            && (n != 6 || buf[0] != 6)
+        {
+            return ESP_ERR_INVALID_ARG;
+        }
         out.copy_from_slice(&buf[1..n + 1]);
     }
     err
@@ -297,6 +305,11 @@ pub fn delete() -> EspErr {
 
 static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Current driver installation state, not a hardware authorization.
+pub fn installed() -> bool {
+    INSTALLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Installs the driver (once; called from the board constructors for strap
 /// detection and from `initBoard()`).
 pub fn init() -> EspErr {
@@ -323,7 +336,8 @@ pub fn init() -> EspErr {
     }
     // SAFETY: `conf` is a valid local read only during the call; no ISR or queues requested.
     let err = unsafe {
-        sys::i2c_param_config(PORT, &conf);
+        let configured = sys::i2c_param_config(PORT, &conf);
+        if configured != ESP_OK { return configured; }
         sys::i2c_driver_install(PORT, conf.mode, 0, 0, 0)
     };
     if err == ESP_OK {

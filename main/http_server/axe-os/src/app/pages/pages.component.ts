@@ -1,11 +1,10 @@
 import { Component, OnDestroy, OnInit } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
 import { NavigationEnd, Router } from '@angular/router';
 import { TranslateService } from '@ngx-translate/core';
 import { NbMenuItem } from '@nebular/theme';
-import { catchError, filter } from 'rxjs/operators';
-import { of, Subscription } from 'rxjs';
-import { IIdentifyV2 } from '../models/IIdentifyV2';
+import { filter } from 'rxjs/operators';
+import { Subscription } from 'rxjs';
+import { DeviceIdentityService } from '../services/device-identity.service';
 
 @Component({
     selector: 'ngx-pages',
@@ -16,12 +15,14 @@ import { IIdentifyV2 } from '../models/IIdentifyV2';
     menu: NbMenuItem[] = [];
 
     private canEnabled = false;
+    private rzoEnabled = false;
+    private identitySub?: Subscription;
     private langSub?: Subscription;
     private routerSub?: Subscription;
 
     constructor(
         private translateService: TranslateService,
-        private http: HttpClient,
+        private identity: DeviceIdentityService,
         private router: Router,
     ) {}
 
@@ -30,10 +31,9 @@ import { IIdentifyV2 } from '../models/IIdentifyV2';
         // items (its initial active-item detection only runs once, at init).
         this.buildMenu();
 
-        this.http.get<IIdentifyV2>('/api/v2/identify').pipe(
-            catchError(() => of(null))
-        ).subscribe(info => {
+        this.identitySub = this.identity.identity$.subscribe(info => {
             this.canEnabled = info?.can?.enabled === true;
+            this.rzoEnabled = info?.deviceModel === 'NexusS1_2';
             this.buildMenu();
         });
 
@@ -50,6 +50,7 @@ import { IIdentifyV2 } from '../models/IIdentifyV2';
     }
 
     ngOnDestroy(): void {
+        this.identitySub?.unsubscribe();
         this.langSub?.unsubscribe();
         this.routerSub?.unsubscribe();
     }
@@ -100,6 +101,8 @@ import { IIdentifyV2 } from '../models/IIdentifyV2';
                 link: '/pages/security',
             },
         ];
+
+        if (this.rzoEnabled) items.splice(1, 0, {title: this.translateService.instant('RZO.DIAGNOSTICS'), icon: 'activity-outline', link: '/pages/rzo'});
 
         if (this.canEnabled) {
             items.push({

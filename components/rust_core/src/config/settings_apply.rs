@@ -125,6 +125,14 @@ pub fn apply(w: &Write, applied: &mut Applied, pid_use_max: bool, s: &mut impl S
         DiscordCoinbaseVerify => s.set_u16(b"alrt_disc_cb_en", b),
         ShowBlockFound => s.set_u16(b"block_found_en", b),
         HeartbeatHours => s.set_u16(b"alrt_hb_intv", u16v),
+        ArgbEnabled => s.set_u16(b"argb_en", b),
+        ArgbEffect => s.set_u16(b"argb_fx", u16v),
+        ArgbRed => s.set_u16(b"argb_r", u16v),
+        ArgbGreen => s.set_u16(b"argb_g", u16v),
+        ArgbBlue => s.set_u16(b"argb_b", u16v),
+        ArgbBrightness => s.set_u16(b"argb_bri", u16v),
+        ArgbCycle => s.set_u16(b"argb_cyc", u16v),
+        ArgbLedCount => s.set_u16(b"argb_n", u16v),
         // CAN node commands go to the node, not the config
         CanFrequency | CanVoltage | CanFan | CanDisplay => {}
         // coinbase verification: remember whether it changed, to re-run it

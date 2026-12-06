@@ -374,10 +374,10 @@ impl Drop for PmLock {
 
 /// The solo mining templates (megabytes in PSRAM) on hold while it lives,
 /// so the web UI image fits.
-struct TemplateHold;
+pub(crate) struct TemplateHold;
 
 impl TemplateHold {
-    fn new() -> TemplateHold {
+    pub(crate) fn new() -> TemplateHold {
         use crate::pool::gbt_client;
         gbt_client::hold(true);
         // a template being read is dropped when it is complete
@@ -564,6 +564,9 @@ fn send_err(req: &mut Request, code: httpd::ErrCode, msg: &CStr) -> EspErr {
 /// `POST /api/system/OTA/github`: `{"url": "https://github.com/shufps/...",
 /// "keep_config": bool}`
 pub fn post_handler(req: &mut Request) -> EspErr {
+    if crate::ota::release::nexus() {
+        return send_err(req, err::E400_BAD_REQUEST, c"Nexus requires a signed RZO release; use manual OTA");
+    }
     let need = req.content_len();
     if need == 0 || need > MAX_BODY {
         return send_err(req, err::E400_BAD_REQUEST, c"Body too large or empty");

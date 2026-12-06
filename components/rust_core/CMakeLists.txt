@@ -4,8 +4,8 @@
 
 # the headers layout_check.c checks the Rust mirrors of the IDF structs
 # against, and those of the bindings (bindings.h); no public headers
-idf_component_register(SRCS "posix_stubs.c" "layout_check.c" "ws_log.c"
-    PRIV_REQUIRES tcp_transport driver esp_adc esp_wifi mbedtls lwip esp_http_client esp_app_format esp_http_server esp_netif esp_eth esp_partition app_update spiffs nvs_flash espressif__mdns lvgl esp_lcd esp_psram)
+idf_component_register(SRCS "posix_stubs.c" "layout_check.c" "ws_log.c" "rzo_argb.c"
+    PRIV_REQUIRES tcp_transport driver esp_driver_rmt esp_adc esp_wifi mbedtls lwip esp_http_client esp_app_format esp_http_server esp_netif esp_eth esp_partition app_update spiffs nvs_flash espressif__mdns lvgl esp_lcd esp_psram spi_flash)
 
 if(IDF_TARGET STREQUAL "esp32s3")
     set(RUST_TARGET "xtensa-esp32s3-espidf")
@@ -56,7 +56,7 @@ add_custom_target(rust_core_cargo
 # esp_hw_support (esp_fill_random), and the mDNS component (mdns.rs); listing
 # them makes them link after it.
 add_prebuilt_library(rust_core_lib ${RUST_LIB}
-    REQUIRES newlib pthread vfs mbedtls libsecp256k1 tcp_transport log esp_hw_support espressif__mdns esp_driver_gpio esp_http_server app_update spiffs esp_eth esp_driver_spi)
+    REQUIRES newlib pthread vfs mbedtls libsecp256k1 tcp_transport log esp_hw_support espressif__mdns esp_driver_gpio esp_http_server app_update spiffs esp_eth esp_driver_spi esp_driver_rmt)
 add_dependencies(${COMPONENT_LIB} rust_core_cargo)
 target_link_libraries(${COMPONENT_LIB} INTERFACE rust_core_lib)
 # the display (src/ui.rs) uses LVGL and the fonts and images of main; main references rust_core too, the static libraries are cyclic
@@ -68,4 +68,4 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE "-u chmod")
 # the firmware entry point is in Rust (src/boot_firmware.rs)
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-u app_main")
 # the websocket log hook (ws_log.c), referenced only by the Rust library
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-u ws_log_install" "-u ws_log_uninstall")
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u ws_log_install" "-u ws_log_uninstall" "-u rzo_argb_init")

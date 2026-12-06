@@ -6,6 +6,9 @@ export const BOARD_ERROR_STRINGS: Record<number, string> = {
   3: 'PSU FAULT',
   4: 'CURRENT PROTECTION',
   5: 'VOLTAGE PROTECTION',
+  7: 'TEMPERATURE SENSOR FAULT',
+  8: 'FAN TACH FAULT',
+  9: 'ASIC FREQUENCY FAULT',
 };
 
 export function boardErrorStr(code: number | undefined): string {
@@ -18,7 +21,7 @@ export function hardwareBoardErrorHint(code: number | undefined): string {
   return `HOME.BOARD_ERROR_HINT_${code}`;
 }
 
-/** The hardware protection errors (1..5) as text; '' for none or another error. */
+/** Hardware protection errors as text; empty for none or another error. */
 export function hardwareBoardError(code: number | undefined): string {
-  return code && code >= 1 && code <= 5 ? boardErrorStr(code) : '';
+  return code && ((code >= 1 && code <= 5) || code === 7 || code === 8 || code === 9) ? boardErrorStr(code) : '';
 }

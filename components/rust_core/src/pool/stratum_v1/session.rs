@@ -104,7 +104,7 @@ impl Session {
         request::extranonce_subscribe(self.track(Request::ExtranonceSubscribe))
     }
 
-    /// `version` is the rolled version delta, as `mining.submit` expects.
+    /// `version` is the BIP310 version_bits value (not a delta).
     pub fn submit(
         &mut self,
         user: &[u8],
@@ -114,8 +114,22 @@ impl Session {
         nonce: u32,
         version: u32,
     ) -> Vec<u8> {
+        self.submit_with_bits(user, job_id, extranonce2, ntime, nonce, Some(version))
+    }
+
+    pub fn submit_with_bits(
+        &mut self, user: &[u8], job_id: &[u8], extranonce2: &[u8],
+        ntime: u32, nonce: u32, bits: Option<u32>,
+    ) -> Vec<u8> {
         let id = self.track(Request::Submit);
-        request::submit(id, user, job_id, extranonce2, ntime, nonce, version)
+        request::submit_with_bits(id, user, job_id, extranonce2, ntime, nonce, bits)
+    }
+
+    /// Live connection: only a pending request can be answered. Duplicate,
+    /// unsolicited and evicted responses must not alter mining statistics
+    /// or setup state. Keep the legacy codec below for reference tests.
+    pub(crate) fn parse_live(&mut self, line: &[u8], message: &mut Message) -> bool {
+        parse::parse_with(line, message, &mut |id| self.take(id))
     }
 
     /// Parses a line; a response is classified by the request it answers.

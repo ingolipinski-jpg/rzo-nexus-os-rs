@@ -449,6 +449,10 @@ pub mod http {
     /// `POST /api/v2/profiles/apply` with `{"id": n}` (no OTP: it only
     /// selects a stored profile).
     pub fn apply(req: &mut Request) -> EspErr {
+        let ticket = match crate::http::settings_worker::reserve(req) {
+            Ok(ticket) => ticket,
+            Err(response) => return response,
+        };
         ensure_default(crate::http::v2::settings::v2_settings_doc);
         let Some(b) = body(req) else {
             return ESP_FAIL;
@@ -460,7 +464,6 @@ pub mod http {
         let Some(name) = super::apply(id, &mut crate::config::settings_apply::Config) else {
             return send_err(req, err::E400_BAD_REQUEST, c"Unknown profile id");
         };
-        crate::config::nvs::request_flush();
         let r = send_doc(
             req,
             Json::Obj(vec![
@@ -468,7 +471,7 @@ pub mod http {
                 (b"name".to_vec(), Json::Str(name)),
             ]),
         );
-        crate::http::sources::reload_settings();
+        ticket.enqueue(crate::http::settings_worker::Job::Reload);
         r
     }
 }

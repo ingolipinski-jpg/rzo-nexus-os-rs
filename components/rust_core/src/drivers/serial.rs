@@ -43,7 +43,7 @@ pub struct UartConfig {
 mod sys {
     pub use crate::idf::raw::{
         uart_driver_install, uart_flush, uart_param_config, uart_read_bytes, uart_set_baudrate,
-        uart_set_pin, uart_write_bytes,
+        uart_set_pin, uart_write_bytes, uart_wait_tx_done, uart_is_driver_installed,
     };
 }
 
@@ -76,6 +76,8 @@ mod sys {
     pub unsafe fn uart_read_bytes(_: u32, _: *mut c_void, _: u32, _: u32) -> c_int {
         0
     }
+    pub unsafe fn uart_is_driver_installed(_: u32) -> bool { false }
+    pub unsafe fn uart_wait_tx_done(_: u32, _: u32) -> c_int { 0 }
     pub unsafe fn uart_flush(_: u32) -> c_int {
         0
     }
@@ -84,7 +86,9 @@ mod sys {
 /// Whole frames: the jobs, the results and the counter tasks send.
 static TX: Mutex<()> = Mutex::new(());
 
-pub fn init() {
+pub fn init() { let _ = init_checked(); }
+
+pub fn init_checked() -> bool {
     log!(Info, TAG, "Initializing serial");
     // the host model has no more fields
     #[allow(clippy::needless_update)]
@@ -100,8 +104,10 @@ pub fn init() {
     };
     // SAFETY: `cfg` is a valid local, only read; null event queue with size 0 means none.
     unsafe {
-        sys::uart_param_config(PORT, &cfg);
-        sys::uart_set_pin(PORT, TXD, RXD, PIN_NO_CHANGE, PIN_NO_CHANGE);
+        if sys::uart_param_config(PORT, &cfg) != 0
+            || sys::uart_set_pin(PORT, TXD, RXD, PIN_NO_CHANGE, PIN_NO_CHANGE) != 0 { return false; }
+        // A normal retry after partial board setup reuses the installed UART.
+        if sys::uart_is_driver_installed(PORT) { return true; }
         // no event queue
         sys::uart_driver_install(
             PORT,
@@ -110,20 +116,38 @@ pub fn init() {
             0,
             core::ptr::null_mut(),
             0,
-        );
+        ) == 0
     }
 }
 
-pub fn set_baud(baud: c_int) {
+pub fn set_baud(baud: c_int) { let _ = set_baud_checked(baud); }
+
+pub fn set_baud_checked(baud: c_int) -> bool {
     log!(Info, TAG, "Changing UART baud to {baud}");
     // SAFETY: plain call with the port number; the driver checks the port.
-    unsafe { sys::uart_set_baudrate(PORT, baud as u32) };
+    baud > 0 && unsafe { sys::uart_set_baudrate(PORT, baud as u32) } == 0
 }
 
 pub fn send(data: &[u8]) -> c_int {
     let _g = TX.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: `data` is readable for `data.len()` bytes; the driver copies them to its TX buffer.
     unsafe { sys::uart_write_bytes(PORT, data.as_ptr() as *const c_void, data.len()) }
+}
+
+/// Checked startup transactions on the same UART used by the normal jobs.
+/// No reservation or permanent dispatch state.
+pub(crate) struct NexusStartupUart;
+impl crate::mining::asic::nexus_startup::CheckedUart for NexusStartupUart {
+    fn send_checked(&mut self, data: &[u8]) -> bool {
+        let _g = TX.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            sys::uart_write_bytes(PORT, data.as_ptr() as *const c_void, data.len()) == data.len() as c_int
+                && sys::uart_wait_tx_done(PORT, crate::idf::ms_to_ticks(100)) == 0
+        }
+    }
+    fn read_checked(&mut self, out: &mut [u8], timeout_ms: u16) -> i32 {
+        rx(out, timeout_ms) as i32
+    }
 }
 
 /// Bytes read within `timeout_ms`, -1 on an error (as a 16-bit count, as
@@ -135,13 +159,15 @@ pub fn rx(buf: &mut [u8], timeout_ms: u16) -> i16 {
     unsafe { sys::uart_read_bytes(PORT, buf.as_mut_ptr() as *mut c_void, len as u32, ticks) as i16 }
 }
 
-pub fn clear() {
+pub fn clear() { let _ = clear_checked(); }
+
+pub fn clear_checked() -> bool {
     // SAFETY: plain call with the port number; the driver checks the port.
-    unsafe { sys::uart_flush(PORT) };
+    (unsafe { sys::uart_flush(PORT) }) == 0
 }
 
-unsafe extern "C" fn uart_send(_: *mut c_void, data: *const u8, len: usize) {
-    send(core::slice::from_raw_parts(data, len));
+unsafe extern "C" fn uart_send(_: *mut c_void, data: *const u8, len: usize) -> i32 {
+    send(core::slice::from_raw_parts(data, len))
 }
 
 unsafe extern "C" fn uart_rx(_: *mut c_void, buf: *mut u8, len: usize, timeout_ms: u16) -> i32 {

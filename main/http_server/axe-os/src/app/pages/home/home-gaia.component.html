@@ -1,3 +1,4 @@
+@let isNexus = (deviceIdentity$ | async)?.deviceModel === 'NexusS1_2';
 <ng-template #loading>
   <h4>{{ 'COMMON.LOADING' | translate }}</h4>
 </ng-template>
@@ -72,10 +73,10 @@
         <div class="nerd-stat nerd-stat--eff">
           <div class="nerd-stat__top">
             <span class="nerd-stat__icon"><nb-icon icon="trending-up-outline"></nb-icon></span>
-            <span class="nerd-stat__head">{{ 'HOME.EFFICIENCY' | translate }}</span>
+            <span class="nerd-stat__head">{{ (info.power.inputEstimated ? 'HOME.EFFICIENCY_ESTIMATED' : 'HOME.EFFICIENCY') | translate }}</span>
           </div>
-          <span class="nerd-stat__value">{{ info.power.watts / (info.performance.hashRate / 1000) | number:'1.2-2' }}<span class="nerd-stat__unit">J/Th</span></span>
-          <span class="nerd-stat__sub nerd-stat__sub--accent">{{ effLabel(info.power.watts / (info.performance.hashRate / 1000)) }}</span>
+          <span class="nerd-stat__value">{{ (efficiencyValue(info) | number:'1.2-2') ?? '—' }}<span class="nerd-stat__unit">J/Th</span></span>
+          <span class="nerd-stat__sub nerd-stat__sub--accent">{{ effLabel(efficiencyValue(info)) }}</span>
         </div>
 
         <!-- 4) Best Difficulty -->
@@ -313,9 +314,9 @@
         <!-- Power -->
         <div class="nerd-panel">
           <div class="nerd-panel__title">Power</div>
-          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'flash-outline', cls: 'm-amber', label: ('PERFORMANCE.INPUT_VOLTAGE' | translate), value: (info.power.voltage | number:'1.1-1'), unit: 'V', raw: info.power.voltage, min: info.power.voltageMin, max: info.power.voltageMax, dfmt: '1.1-1' }"></ng-container>
-          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'activity-outline', cls: 'm-blue', label: ('PERFORMANCE.INPUT_CURRENT' | translate), value: (info.power.currentA | number:'1.2-2'), unit: 'A', raw: info.power.currentA, min: (info.power.currentAMin ?? 0), max: (info.power.currentAMax ?? 6), dfmt: '1.0-0' }"></ng-container>
-          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'battery-outline', cls: 'm-amber', label: ('PERFORMANCE.POWER' | translate), value: (info.power.watts | number:'1.1-1'), unit: 'W', raw: info.power.watts, min: (info.power.min ?? 0), max: (info.power.max ?? info.power.watts), dfmt: '1.0-0' }"></ng-container>
+          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'flash-outline', cls: 'm-amber', label: ('PERFORMANCE.INPUT_VOLTAGE' | translate), value: ((info.power.voltage | number:'1.1-1') ?? '—'), unit: 'V', raw: info.power.voltage, min: info.power.voltageMin, max: info.power.voltageMax, dfmt: '1.1-1' }"></ng-container>
+          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'activity-outline', cls: 'm-blue', label: ((info.power.inputEstimated ? 'PERFORMANCE.INPUT_CURRENT_ESTIMATED' : 'PERFORMANCE.INPUT_CURRENT') | translate), value: ((info.power.currentA | number:'1.2-2') ?? '—'), unit: 'A', raw: info.power.currentA, min: (info.power.currentAMin ?? 0), max: (info.power.currentAMax ?? 6), dfmt: '1.0-0' }"></ng-container>
+          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'battery-outline', cls: 'm-amber', label: ((info.power.inputEstimated ? 'PERFORMANCE.POWER_ESTIMATED' : 'PERFORMANCE.POWER') | translate), value: ((info.power.watts | number:'1.1-1') ?? '—'), unit: 'W', raw: info.power.watts, min: (info.power.min ?? 0), max: (info.power.max ?? info.power.watts), dfmt: '1.0-0' }"></ng-container>
         </div>
 
         <!-- Heat -->
@@ -325,10 +326,10 @@
           <ng-container *ngIf="info.thermal.vrTemp > 0" [ngTemplateOutlet]="metricRow" [ngTemplateOutletContext]="{ icon: 'thermometer-outline', cls: (isGaiaDark ? 'm-vr' : 'm-cyan'), label: ('PERFORMANCE.VR_TEMP' | translate), value: (info.thermal.vrTemp | number:'1.1-1'), unit: '°C', raw: info.thermal.vrTemp, min: 0, max: vrShutdownTempC(info), dfmt: '1.0-0' }"></ng-container>
           <!-- ASIC fan, and the VR fan on boards with a second fan channel (both Gaia themes). -->
           <ng-container *ngIf="info.thermal.fans?.[0] as asicFan">
-            <ng-container *ngTemplateOutlet="metricRow; context: { fan: true, cls: (isGaiaDark ? 'm-asic' : 'm-amber'), label: ('HOME.FAN_ASICS_LABEL' | translate), value: (asicFan.speed | number:'1.0-0'), unit: '%', raw: asicFan.speed, min: 0, max: 100, dfmt: '1.0-0', secondary: (shouldShowFanRpm(asicFan.speed, asicFan.rpm) ? ((asicFan.rpm | number:'1.0-0') + ' RPM') : '— RPM'), hint: (shouldShowLowRpmHint(asicFan.speed, asicFan.rpm) ? ('HOME.FAN_LOW_RPM_HINT' | translate) : '') }"></ng-container>
+            <ng-container *ngTemplateOutlet="metricRow; context: { fan: true, cls: (isGaiaDark ? 'm-asic' : 'm-amber'), label: ((isNexus ? 'RZO.FAN_MAIN' : 'HOME.FAN_ASICS_LABEL') | translate), value: (asicFan.speed | number:'1.0-0'), unit: '%', raw: asicFan.speed, min: 0, max: 100, dfmt: '1.0-0', secondary: (shouldShowFanRpm(asicFan.speed, asicFan.rpm) ? ((asicFan.rpm | number:'1.0-0') + ' RPM') : '— RPM'), hint: (shouldShowLowRpmHint(asicFan.speed, asicFan.rpm) ? ((isNexus ? 'RZO.TACH_UNCONFIRMED' : 'HOME.FAN_LOW_RPM_HINT') | translate) : '') }"></ng-container>
           </ng-container>
           <ng-container *ngIf="info.thermal.fans?.[1] as vrFan">
-            <ng-container *ngTemplateOutlet="metricRow; context: { fan: true, cls: (isGaiaDark ? 'm-vr' : 'm-cyan'), label: ('HOME.FAN_VR_LABEL' | translate), value: (vrFan.speed | number:'1.0-0'), unit: '%', raw: vrFan.speed, min: 0, max: 100, dfmt: '1.0-0', secondary: (shouldShowFanRpm(vrFan.speed, vrFan.rpm) ? ((vrFan.rpm | number:'1.0-0') + ' RPM') : '— RPM'), hint: (shouldShowLowRpmHint(vrFan.speed, vrFan.rpm) ? ('HOME.FAN_LOW_RPM_HINT' | translate) : '') }"></ng-container>
+            <ng-container *ngTemplateOutlet="metricRow; context: { fan: true, cls: (isGaiaDark ? 'm-vr' : 'm-cyan'), label: ((isNexus ? 'RZO.FAN_OPTIONAL' : 'HOME.FAN_VR_LABEL') | translate), value: (vrFan.speed | number:'1.0-0'), unit: '%', raw: vrFan.speed, min: 0, max: 100, dfmt: '1.0-0', secondary: ((isNexus || shouldShowFanRpm(vrFan.speed, vrFan.rpm)) ? ((vrFan.rpm | number:'1.0-0') + ' RPM') : '— RPM'), hint: (shouldShowLowRpmHint(vrFan.speed, vrFan.rpm) ? ((isNexus ? 'RZO.TACH_UNCONFIRMED' : 'HOME.FAN_LOW_RPM_HINT') | translate) : '') }"></ng-container>
           </ng-container>
         </div>
 
@@ -341,7 +342,7 @@
               <nb-icon icon="edit-2-outline"></nb-icon>
             </a>
           </div>
-          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'flash-outline', cls: 'm-amber', label: ('PERFORMANCE.ASIC_VOLTAGE_MEASURED' | translate), value: (info.power.coreVoltageActual | number:'1.2-2'), unit: 'V', raw: info.power.coreVoltageActual, min: 0.8, max: asicCoreVoltageMax(info), dfmt: '1.2-2' }"></ng-container>
+          <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'flash-outline', cls: 'm-amber', label: ((info.power.inputEstimated ? 'RZO.RAIL_VOLTAGE' : 'PERFORMANCE.ASIC_VOLTAGE_MEASURED') | translate), value: ((info.power.coreVoltageActual | number:'1.2-2') ?? '—'), unit: 'V', raw: info.power.coreVoltageActual, min: 0.8, max: asicCoreVoltageMax(info), dfmt: '1.2-2' }"></ng-container>
           <ng-container *ngTemplateOutlet="metricRow; context: { icon: 'activity-outline', cls: 'm-cyan', label: ('PERFORMANCE.ASIC_FREQUENCY' | translate), value: (info.performance.frequency | number:'1.0-0'), unit: 'MHz', raw: info.performance.frequency, min: 0, max: asicFreqMax(info), dfmt: '1.0-0' }"></ng-container>
         </div>
 
@@ -373,9 +374,10 @@
 
       <!-- GAIA footer: version text + Nerd*OS logo bottom-right -->
       <div class="nerd-footer">
-        <span class="nerd-footer__text" *ngIf="sysInfo$ | async as sys">{{ sys.deviceModel }} · MinerOS {{ sys.version }}</span>
+        <span class="nerd-footer__text" *ngIf="sysInfo$ | async as sys">{{ sys.deviceModel }} · {{ isNexus ? 'RZO Nexus OS' : 'MinerOS' }} {{ sys.version }}</span>
         <div class="nerdos-logo-wrap__inner nerd-footer__logo" [style.--nerdos-logo-color]="nerdOsLogoColor">
-          <div class="nerdos-logo" aria-label="Nerd*OS"></div>
+          <span *ngIf="isNexus" class="rzo-dashboard-brand">RZO Nexus OS</span>
+          <div *ngIf="!isNexus" class="nerdos-logo" aria-label="Nerd*OS"></div>
         </div>
       </div>
 

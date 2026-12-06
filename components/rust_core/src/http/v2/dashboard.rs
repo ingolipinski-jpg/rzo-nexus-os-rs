@@ -73,6 +73,8 @@ pub struct Dashboard {
     pub chip_error_rate: Vec<f32>,
     pub asic_temps: Vec<f32>,
     pub watts: f32,
+    /// Nexus input power/current use the stock estimate, not a sensor.
+    pub input_estimated: bool,
     pub min_power: f32,
     pub max_power: f32,
     /// mV
@@ -165,6 +167,7 @@ pub fn dashboard(s: &Dashboard) -> Json {
         .float("currentAMin", s.min_current_a)
         .float("currentAMax", s.max_current_a)
         .float("coreVoltageActual", s.vout);
+    if s.input_estimated { pwr.bool("inputEstimated", true); }
     d.obj("power", pwr);
 
     let mut therm = Obj::new();
@@ -312,6 +315,7 @@ pub(crate) fn get(req: &mut Request) -> EspErr {
             .push(crate::board::board_core::CHIP_TEMPS.get(i));
     }
 
+    d.input_estimated = b.device_model.to_bytes() == b"NexusS1_2";
     d.watts = mgmt::get(0);
     d.min_power = b.min_pin;
     d.max_power = b.max_pin;
@@ -392,4 +396,23 @@ fn last_block() -> Option<LastBlock> {
         pool,
         difficulty,
     })
+}
+
+#[cfg(test)]
+mod rzo_tests {
+    use super::*;
+
+    #[test]
+    fn nexus_dashboard_identifies_estimates_and_unknown_values() {
+        let s = Dashboard { input_estimated: true, watts: f32::NAN,
+            current: f32::NAN, voltage: 12000.0, ..Default::default() };
+        let bytes = dashboard(&s).serialize();
+        let doc = crate::util::ajson::deserialize(&bytes).unwrap();
+        let power = doc.get("power");
+        assert_eq!(power.get("inputEstimated").as_bool(), Some(true));
+        assert!(power.get("watts").is_null());
+        assert!(power.get("currentA").is_null());
+        assert_eq!(power.get("voltage").as_f32(), Some(12.0));
+        assert!(dashboard(&Dashboard::default()).get("power").get("inputEstimated").is_null());
+    }
 }

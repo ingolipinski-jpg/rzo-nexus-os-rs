@@ -13,9 +13,10 @@ use crate::http::settings::{
     boolean, fans, field, flag, nonzero, screen_off_secs, string, tenths, uint, Out, Setting as S,
     Write,
 };
-use crate::http::sources::{board, fan_settings, reload_settings};
+use crate::http::sources::{board, fan_settings};
+use crate::http::settings_worker::{self, Job};
 use crate::idf::httpd::Request;
-use crate::idf::{EspErr, ESP_FAIL, ESP_OK};
+use crate::idf::{EspErr, ESP_FAIL};
 use crate::util::ajson::Json;
 
 /// One pool of `GET /api/v2/settings`.
@@ -80,6 +81,7 @@ pub struct V2Settings {
     pub auto_screen_off: bool,
     /// seconds
     pub auto_screen_off_timeout: u32,
+    pub argb: Option<crate::display::argb::Settings>,
 }
 
 /// `GET /api/v2/settings`
@@ -158,6 +160,14 @@ pub fn v2_settings(s: &V2Settings) -> Json {
         .int("invertScreen", s.invert_screen as i64)
         .int("autoScreenOff", s.auto_screen_off as i64)
         .int("autoScreenOffTimeout", s.auto_screen_off_timeout as i64);
+    if let Some(a) = s.argb {
+        let mut o = Obj::new();
+        o.bool("enabled", a.enabled).uint("effect", a.effect as u64)
+            .uint("red", a.red as u64).uint("green", a.green as u64)
+            .uint("blue", a.blue as u64).uint("brightness", a.brightness as u64)
+            .uint("cycle", a.cycle as u64).uint("ledCount", a.led_count as u64);
+        d.obj("argb", o);
+    }
     d.into()
 }
 
@@ -186,6 +196,16 @@ pub fn settings_v2(doc: &Json) -> Vec<Write> {
         0,
         screen_off_secs(f("autoScreenOffTimeout")),
     );
+    let argb = f("argb");
+    out.bool(S::ArgbEnabled, 0, boolean(field(argb, "enabled")));
+    for (key, setting, min, max) in [
+        ("effect", S::ArgbEffect, 0, 3),
+        ("red", S::ArgbRed, 0, 255), ("green", S::ArgbGreen, 0, 255),
+        ("blue", S::ArgbBlue, 0, 255), ("brightness", S::ArgbBrightness, 0, 100),
+        ("cycle", S::ArgbCycle, 300, 8000), ("ledCount", S::ArgbLedCount, 6, 12),
+    ] {
+        out.num(setting, 0, uint(field(argb, key), max).filter(|v| *v >= min));
+    }
     out.bool(S::MempoolCustom, 0, boolean(f("mempoolCustom")));
     out.text(S::MempoolUrl, 0, string(f("mempoolUrl")));
     out.bool(S::FanPolarity, 0, boolean(f("invertFanPolarity")));
@@ -314,18 +334,33 @@ pub(crate) fn v2_settings_doc() -> crate::util::ajson::Json {
     v.auto_screen_off = cfg::auto_screen_off();
     v.auto_screen_off_timeout = cfg::screen_off_secs();
 
+    if b.device_model.to_bytes() == b"NexusS1_2" {
+        v.argb = Some(crate::display::argb::Settings::load());
+    }
     v2_settings(&v)
 }
 
 /// The same structure as `GET /api/v2/settings`, all fields optional; the
 /// pools as a `pools[]` array.
 pub(crate) fn patch(req: &mut Request) -> EspErr {
+    let ticket = match settings_worker::reserve(req) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
     let Ok(verify_changed) =
         crate::http::reply::apply_pool_settings(req, false, false, c"v2_settings")
     else {
         return ESP_FAIL;
     };
 
+    // Preserve the existing empty success response. Enqueue even if the
+    // client disconnected: the RAM config was already changed.
+    let response = req.end_chunks();
+    ticket.enqueue(Job::VerifyAndReload(verify_changed));
+    response
+}
+
+pub(crate) fn rerun_verification(verify_changed: [bool; 2]) {
     // re-run the verification (unblocked and counted afresh if its settings
     // changed)
     if let Some(m) = crate::pool::manager::get() {
@@ -341,17 +376,23 @@ pub(crate) fn patch(req: &mut Request) -> EspErr {
             crate::system::clear_error(COINBASE_VERIFY_FAULT);
         }
     }
-
-    crate::config::nvs::request_flush();
-    req.end_chunks();
-    reload_settings();
-    ESP_OK
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn argb_fields_validate_individually_and_are_optional() {
+        let body = crate::util::ajson::deserialize(br#"{"argb":{"enabled":true,"effect":2,"red":255,"green":256,"blue":0,"brightness":101,"cycle":300,"ledCount":12}}"#).unwrap();
+        let writes = settings_v2(&body);
+        assert_eq!(writes.len(), 6);
+        assert!(writes.iter().any(|w| w.setting == S::ArgbBlue && w.num == 0));
+        assert!(!writes.iter().any(|w| matches!(w.setting, S::ArgbGreen | S::ArgbBrightness)));
+        assert!(v2_settings(&V2Settings::default()).get("argb").is_null());
+        let s = V2Settings { argb: Some(crate::display::argb::Settings::default()), ..V2Settings::default() };
+        assert_eq!(v2_settings(&s).get("argb").get("ledCount").as_uint(12), Some(6));
+    }
     #[test]
     fn auto_screen_off_timeout_range() {
         let get = |body: &str| {

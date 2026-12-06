@@ -29,7 +29,7 @@ pub trait Env {
     fn park_if_paused(&mut self) -> bool;
     /// The chain's frequency (MHz); None while it is not initialized.
     fn current(&mut self) -> Option<f32>;
-    /// Sends one frequency; false without PLL settings for it.
+    /// Sends one frequency; false without PLL settings or on TX failure.
     fn step(&mut self, mhz: f32) -> bool;
     fn sleep_ms(&mut self, ms: u32);
     /// Waits up to `ms` for a new request; the requested target and whether
@@ -38,7 +38,9 @@ pub trait Env {
         wait_target(ms)
     }
     fn set_ramping(&mut self, on: bool) {
-        RAMPING.store(on, Ordering::Release);
+        // An older ramp must not clear the pending flag of a newer request.
+        let t = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if on || !t.1 { RAMPING.store(on, Ordering::Release); }
     }
 }
 
@@ -50,8 +52,11 @@ static RAMPING: AtomicBool = AtomicBool::new(false);
 
 /// Ramps the chain to `mhz` (returns at once).
 pub fn request(mhz: f32) {
-    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = (Some(mhz), true);
-    RAMPING.store(true, Ordering::Release);
+    {
+        let mut t = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        *t = (Some(mhz), true);
+        RAMPING.store(true, Ordering::Release);
+    }
     WAKE.notify_all();
 }
 
@@ -135,7 +140,7 @@ fn step(env: &mut impl Env, state: &mut State) -> bool {
         log!(
             Error,
             TAG,
-            "no PLL settings for {} MHz, ramp to {} MHz stopped",
+            "PLL settings or TX failed for {} MHz, ramp to {} MHz stopped",
             f as i32,
             *target as i32
         );
@@ -238,6 +243,16 @@ mod tests {
         let expected: Vec<f32> = frequency_ramp(56.25, 81.0).collect();
         assert_eq!(f.sent, expected);
         assert!(!f.ramping);
+    }
+
+    #[test]
+    fn nexus_stock_ramp_has_pll_settings_for_every_step() {
+        let steps: Vec<f32> = frequency_ramp(56.25, 800.0).collect();
+        assert_eq!(steps.len(), 120);
+        assert_eq!(steps[0], 62.5);
+        assert_eq!(steps[118..], [800.0, 800.0]);
+        assert!(steps.iter().all(|&f| super::super::pll_settings(f).is_some()));
+        assert_eq!(STEP_MS, 100);
     }
 
     #[test]

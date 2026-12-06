@@ -9,7 +9,7 @@ Web-UI: {{ currentWebVersion }}<br/>
 <nb-card>
   <nb-card-header>{{ 'SETTINGS.TITLE' | translate }}</nb-card-header>
   <nb-card-body>
-    <app-edit></app-edit>
+    <app-edit (settingsLoaded)="onSettingsLoaded($event)"></app-edit>
   </nb-card-body>
 </nb-card>
 
@@ -24,7 +24,7 @@ Web-UI: {{ currentWebVersion }}<br/>
 <!-- Flex container for the update cards -->
 <div class="cards-container">
   <!-- Single "Release & Update" Card -->
-  <nb-card class="card-item version-card">
+  <nb-card class="card-item version-card" *ngIf="deviceModel && deviceModel !== 'NexusS1_2'">
     <nb-card-header>
       <div class="version-header">
         <span>{{ 'UPDATE.RELEASE_AND_UPDATE' | translate }}</span>
@@ -131,15 +131,16 @@ Web-UI: {{ currentWebVersion }}<br/>
 
 
   <div class="card-item" *ngIf="!isDangerZone"></div>
-  <nb-card class="card-item" style="position: relative;" *ngIf="isDangerZone">
+  <nb-card class="card-item" style="position: relative;" *ngIf="isDangerZone || deviceModel === 'NexusS1_2'">
     <nb-card-header>
       {{ 'UPDATE.LEGACY' | translate }}
     </nb-card-header>
     <nb-card-body>
+      <p *ngIf="deviceModel === 'NexusS1_2'">{{ 'UPDATE.RZO_SIGNED_RELEASE' | translate }}</p>
       <!-- Manual File Upload -->
       <div class="update-section">
         <h6>{{ 'UPDATE.MANUAL_FIRMWARE_UPDATE' | translate }}</h6>
-        <input type="file" #firmwareInput hidden (change)="onFirmwareFileSelected($event)" accept=".bin">
+        <input type="file" #firmwareInput hidden (change)="onFirmwareFileSelected($event)" [attr.accept]="deviceModel === 'NexusS1_2' ? '.rzo' : '.bin'">
         <div class="action-buttons">
           <button nbButton [status]="'basic'" size="small" (click)="firmwareInput.click()">
             <nb-icon icon="folder-outline" pack="eva"></nb-icon>&nbsp;

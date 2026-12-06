@@ -1,6 +1,6 @@
 import { HttpClient, HttpEvent, HttpParams, HttpResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { Observable } from 'rxjs';
+import { Observable, timeout } from 'rxjs';
 import { eASICModel } from '../models/enum/eASICModel';
 import { ISystemInfo } from '../models/ISystemInfo';
 import { IDashboardV2 } from '../models/IDashboardV2';
@@ -249,7 +249,7 @@ export class SystemService {
   }
 
   public getIdentifyV2(uri: string = ''): Observable<IIdentifyV2> {
-    return this.httpClient.get<IIdentifyV2>(`${uri}/api/v2/identify`);
+    return this.httpClient.get<IIdentifyV2>(`${uri}/api/v2/identify`).pipe(timeout(8000));
   }
 
   public getSystemV2(): Observable<ISystemV2> {

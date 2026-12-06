@@ -311,6 +311,13 @@ impl FanController {
 
     /// One control cycle: reads the RPMs, runs the PIDs, drives the fans.
     pub fn update(&self, fans: &mut impl Fans, chip_temp_max: f32, vr_temp: f32) {
+        self.update_with_floor(fans, chip_temp_max, vr_temp, 0);
+    }
+
+    /// Apply a board-specific minimum duty without changing measured
+    /// temperatures, PID configuration, or the overheat thresholds.
+    pub fn update_with_floor(&self, fans: &mut impl Fans, chip_temp_max: f32, vr_temp: f32, floor: u16) {
+        let floor = floor.min(100);
         let channels = self.channels;
         self.with(|s| {
             let overheat_input = [chip_temp_max, vr_temp];
@@ -336,7 +343,7 @@ impl FanController {
                 }
                 s.overheated[ch] = false;
                 if c.mode == MODE_LINKED && ch > 0 {
-                    s.perc[ch] = s.perc[0];
+                    s.perc[ch] = s.perc[0].max(floor);
                     fans.set_speed(ch, s.perc[ch] as f32 / 100.0);
                     continue;
                 }
@@ -349,6 +356,7 @@ impl FanController {
                         100
                     }
                 };
+                s.perc[ch] = s.perc[ch].max(floor).min(100);
                 fans.set_speed(ch, s.perc[ch] as f32 / 100.0);
             }
         });
@@ -430,6 +438,22 @@ mod tests {
             manual_speed: speed,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn board_floor_applies_to_physical_commands_and_linked_channel() {
+        let fc = FanController::new(2, 2000, [manual(15), ChannelConfig::default()], true);
+        let mut f = F { set: vec![] };
+        fc.update_with_floor(&mut f, 50.0, 45.0, 80);
+        assert_eq!((fc.speed_perc(0), fc.speed_perc(1)), (80, 80));
+        assert_eq!(f.set, vec![(0, 0.8), (1, 0.8)]);
+        assert!(!fc.overheated(0));
+        fc.update_with_floor(&mut f, 75.0, 45.0, 50);
+        assert_eq!(fc.speed_perc(0), 100);
+        assert!(fc.overheated(0));
+        fc.set_idle(true);
+        fc.update_with_floor(&mut f, 35.0, 30.0, 0);
+        assert_eq!((fc.speed_perc(0), fc.speed_perc(1)), (0, 0));
     }
 
     #[test]

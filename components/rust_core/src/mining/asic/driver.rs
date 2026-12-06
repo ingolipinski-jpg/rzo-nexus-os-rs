@@ -5,11 +5,12 @@
 //!
 //! Several tasks use one driver at the same time (jobs, results, counters,
 //! frequency changes), as before; the state is behind a mutex that is never
-//! held during UART I/O (a receive blocks up to 60 s).
+//! held during RX. The ticket-mask cache is serialized with its short TX enqueue.
 //!
 //! A chip ID response shorter than 5 bytes is not counted.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::{
     difficulty_mask, encode_frame, frequency_ramp, parse_response, pll_settings, vr_freq_to_reg,
@@ -40,6 +41,12 @@ pub const JOB_LEN: usize = 82;
 /// The serial port to the chain.
 pub trait Uart {
     fn send(&mut self, data: &[u8]);
+    /// True when the complete frame was accepted by the local transport.
+    /// Legacy/mock transports retain their original send behavior.
+    fn send_checked(&mut self, data: &[u8]) -> bool {
+        self.send(data);
+        true
+    }
     /// Bytes received (up to `buf.len()`), 0 on a timeout, < 0 on an error.
     fn rx(&mut self, buf: &mut [u8], timeout_ms: u16) -> i32;
     /// Drops what was received so far.
@@ -95,6 +102,10 @@ struct State {
     asic_difficulty: u32,
     /// Chip address spacing (set by init).
     address_interval: u8,
+    /// Nexus uses a framed stream receiver after its native initialization.
+    nexus_stream: bool,
+    // A failed PLL transport leaves the physical frequency unknown until reset.
+    frequency_command_failed: bool,
 }
 
 pub struct Driver {
@@ -111,6 +122,8 @@ impl Driver {
                 actual_frequency: 0.0,
                 asic_difficulty: 0xffff_ffff,
                 address_interval: 2,
+                nexus_stream: false,
+                frequency_command_failed: false,
             }),
         }
     }
@@ -190,7 +203,21 @@ impl Driver {
         }
     }
 
-    /// Sets the PLL for `target` MHz; false if there are no settings for it.
+    pub(crate) fn uses_nexus_stream(&self) -> bool {
+        self.state().nexus_stream
+    }
+
+    pub fn frequency_command_failed(&self) -> bool {
+        self.state().frequency_command_failed
+    }
+
+    /// Local TX completion, not a physical PLL readback or measurement.
+    pub fn frequency_commanded(&self, target: f32) -> bool {
+        let s = self.state();
+        !s.frequency_command_failed && s.actual_frequency > 0.0 && s.current_frequency == target
+    }
+
+    /// Sets the PLL for `target` MHz; false without settings or on TX failure.
     pub fn send_hash_frequency(&self, uart: &mut impl Uart, target: f32) -> bool {
         let Some(pll) = pll_settings(target) else {
             log!(
@@ -199,9 +226,16 @@ impl Driver {
                 "Didn't find PLL settings for target frequency {}",
                 mhz(target)
             );
+            let mut s = self.state();
+            if s.nexus_stream { s.frequency_command_failed = true; }
             return false;
         };
-        self.send(uart, CMD_WRITE_ALL, &pll.data);
+        if !uart.send_checked(&encode_frame(CMD_WRITE_ALL, &pll.data)) {
+            log!(Error, TAG, "PLL UART TX failed for {} MHz", mhz(target));
+            let mut s = self.state();
+            if s.nexus_stream { s.frequency_command_failed = true; }
+            return false;
+        }
         log!(
             Info,
             TAG,
@@ -255,17 +289,22 @@ impl Driver {
     }
 
     /// The ticket mask for `difficulty`, sent only when it changes.
-    pub fn set_difficulty_mask(&self, uart: &mut impl Uart, difficulty: i32) {
+    pub fn set_difficulty_mask(&self, uart: &mut impl Uart, difficulty: i32) -> bool {
         let (mask, data) = difficulty_mask(difficulty);
-        {
-            let mut s = self.state();
-            if s.asic_difficulty == mask {
-                return;
-            }
-            s.asic_difficulty = mask;
+        let mut s = self.state();
+        if s.asic_difficulty == mask {
+            return true;
         }
+        if !uart.send_checked(&encode_frame(CMD_WRITE_ALL, &data)) {
+            // A partial/failed write leaves the actual ASIC mask unknown.
+            // Retry even if the next request matches the previous mask.
+            s.asic_difficulty = 0xffff_ffff;
+            log!(Warn, TAG, "ASIC ticket mask TX failed; will retry");
+            return false;
+        }
+        s.asic_difficulty = mask;
         log!(Info, TAG, "Setting ASIC difficulty mask to {mask}");
-        self.send(uart, CMD_WRITE_ALL, &data);
+        true
     }
 
     /// Sends a job; returns the job ID the chips got (and report back).
@@ -281,6 +320,24 @@ impl Driver {
         prev_block_hash_be: &[u8; 32],
         version: u32,
     ) -> u8 {
+        let _ = self.send_work_checked(uart, job_id, starting_nonce, nbits, ntime,
+            merkle_root_be, prev_block_hash_be, version);
+        self.chip.job_to_asic_id(job_id as u8)
+    }
+
+    /// Runtime dispatch: distinguish accepted TX bytes from a failed enqueue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_work_checked(
+        &self,
+        uart: &mut impl Uart,
+        job_id: u32,
+        starting_nonce: u32,
+        nbits: u32,
+        ntime: u32,
+        merkle_root_be: &[u8; 32],
+        prev_block_hash_be: &[u8; 32],
+        version: u32,
+    ) -> Option<u8> {
         let asic_id = self.chip.job_to_asic_id(job_id as u8);
         let mut job = [0u8; JOB_LEN];
         job[0] = asic_id;
@@ -291,23 +348,34 @@ impl Driver {
         job[14..46].copy_from_slice(merkle_root_be);
         job[46..78].copy_from_slice(prev_block_hash_be);
         job[78..82].copy_from_slice(&version.to_le_bytes());
-        self.send_raw_job(uart, &job);
-        asic_id
+        self.send_raw_job_checked(uart, &job).then_some(asic_id)
     }
 
     /// Sends a job built elsewhere (CAN slave).
     pub fn send_raw_job(&self, uart: &mut impl Uart, job: &[u8; JOB_LEN]) {
-        self.send(uart, TYPE_JOB | GROUP_SINGLE | CMD_WRITE, job);
+        let _ = self.send_raw_job_checked(uart, job);
     }
 
-    /// Waits up to 60 s for a response: a nonce or a register value. `None`
-    /// on a timeout, an error or garbage (then the UART is flushed).
+    fn send_raw_job_checked(&self, uart: &mut impl Uart, job: &[u8; JOB_LEN]) -> bool {
+        let ok = uart.send_checked(&encode_frame(TYPE_JOB | GROUP_SINGLE | CMD_WRITE, job));
+        if !ok {
+            log!(Warn, TAG, "ASIC job TX failed");
+        }
+        ok
+    }
+
+    /// Waits up to RX_TIMEOUT_MS for a response. Nexus assembles fragmented
+    /// reads and resynchronizes without flushing the UART receive queue.
     pub fn process_work(&self, uart: &mut impl Uart) -> Option<TaskResult> {
+        if self.state().nexus_stream {
+            let frame = read_nexus_frame(uart)?;
+            return super::nexus_result::parse_nexus_response(&frame);
+        }
         let mut buf = [0u8; RESPONSE_LEN];
         // short, so the result task reaches its pause point within a power
         // task cycle (an idle chain just gives an empty read)
         let n = uart.rx(&mut buf, RX_TIMEOUT_MS);
-        if n < 0 {
+        if n < 0 || n as usize > buf.len() {
             log!(Info, TAG, "Error in serial RX");
             return None;
         }
@@ -365,7 +433,23 @@ impl Driver {
         difficulty: u32,
         vr_frequency: u32,
     ) -> u8 {
+        self.init_inner(uart, asic_count, difficulty, vr_frequency, false)
+    }
+
+    // Reuse the same register sequence. Only the Nexus checked path uses
+    // strict enumeration; the existing boards retain their original behavior.
+    pub(super) fn init_inner(
+        &self,
+        uart: &mut impl Uart,
+        asic_count: u16,
+        difficulty: u32,
+        vr_frequency: u32,
+        strict_nexus: bool,
+    ) -> u8 {
         let chip = self.chip;
+        if strict_nexus && (chip != Chip::Bm1373 || asic_count != 2) {
+            return 0;
+        }
         // version rolling mask 0xffff; the BM1373 without the enable bit
         // until the end
         let vr_mask = if chip == Chip::Bm1373 { 0x80 } else { 0x90 };
@@ -373,7 +457,14 @@ impl Driver {
             self.write_all(uart, 0xa4, [vr_mask, 0x00, 0xff, 0xff]);
         }
 
-        let chips = self.count_asics(uart);
+        let chips = if strict_nexus {
+            if !super::nexus_startup::count_two(uart) {
+                return 0;
+            }
+            2
+        } else {
+            self.count_asics(uart)
+        };
         if chips == asic_count as i32 {
             log!(
                 Info,
@@ -428,7 +519,9 @@ impl Driver {
             self.write_all(uart, 0x3c, value);
         }
 
-        self.set_difficulty_mask(uart, difficulty as i32);
+        if !self.set_difficulty_mask(uart, difficulty as i32) && strict_nexus {
+            return 0;
+        }
 
         match chip {
             Chip::Bm1366 | Chip::Bm1368 => {
@@ -472,8 +565,53 @@ impl Driver {
         // enable version rolling
         self.write_all(uart, 0xa4, [0x90, 0x00, 0xff, 0xff]);
 
+        self.state().nexus_stream = strict_nexus;
         chips as u8
     }
+}
+
+/// Read one structural BM1373 frame from a byte stream. Keep only the
+/// bytes needed for this response so subsequent frames stay in the UART.
+/// A partial frame is assembled within one bounded read window; after an
+/// idle/error boundary it is discarded locally, never by purging queued RX.
+/// CRC semantics and the wire job mapping still require physical captures.
+fn read_nexus_frame(uart: &mut impl Uart) -> Option<[u8; RESPONSE_LEN]> {
+    let mut frame = [0u8; RESPONSE_LEN];
+    let mut used = 0;
+    let deadline = Instant::now() + Duration::from_millis(RX_TIMEOUT_MS as u64);
+    // Bound the CPU work even if a damaged link produces endless garbage.
+    for _ in 0..32 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let timeout = remaining.as_millis().clamp(1, RX_TIMEOUT_MS as u128) as u16;
+        let n = uart.rx(&mut frame[used..], timeout);
+        if n == 0 {
+            return None;
+        }
+        if n < 0 || n as usize > frame.len() - used {
+            log!(Warn, TAG, "Nexus UART read failed: {n}");
+            return None;
+        }
+        used += n as usize;
+        if let Some(start) = frame[..used].windows(2).position(|w| w == [0xaa, 0x55]) {
+            if start != 0 {
+                frame.copy_within(start..used, 0);
+                used -= start;
+            }
+            if used == RESPONSE_LEN {
+                return Some(frame);
+            }
+        } else {
+            // An AA at the end of a read can be the start of the next frame.
+            used = usize::from(frame[used - 1] == 0xaa);
+            if used != 0 {
+                frame[0] = 0xaa;
+            }
+        }
+    }
+    None
 }
 
 /// `%.2f` without Rust's float formatting (~10 KB of code); NaN shows as 0.00.
@@ -496,6 +634,198 @@ fn next_power_of_two(n: i32) -> i32 {
 mod tests {
     use super::*;
 
+    use std::collections::VecDeque;
+
+    const FRAME: [u8; RESPONSE_LEN] = [0xaa, 0x55, 1, 2, 3, 4, 0, 0x30, 0x12, 0x34, 0x80];
+    const REG: [u8; RESPONSE_LEN] = [0xaa, 0x55, 0, 0, 0, 42, 16, 0x90, 0, 0, 0];
+
+    #[derive(Default)]
+    struct Stream {
+        reads: VecDeque<Result<Vec<u8>, i32>>,
+        calls: usize,
+    }
+    impl Uart for Stream {
+        fn send(&mut self, _: &[u8]) {}
+        fn rx(&mut self, buf: &mut [u8], timeout: u16) -> i32 {
+            assert!((1..=RX_TIMEOUT_MS).contains(&timeout));
+            self.calls += 1;
+            match self.reads.pop_front() {
+                None => 0,
+                Some(Err(n)) => n,
+                Some(Ok(mut bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        self.reads.push_front(Ok(bytes.split_off(n)));
+                    }
+                    n as i32
+                }
+            }
+        }
+        fn clear(&mut self) { panic!("Nexus receiver must not flush queued results"); }
+        fn delay_ms(&mut self, _: u32) {}
+    }
+    fn stream(chunks: &[&[u8]]) -> Stream {
+        Stream { reads: chunks.iter().map(|b| Ok(b.to_vec())).collect(), calls: 0 }
+    }
+    #[derive(Default)]
+    struct TxMock {
+        fail: bool,
+        frames: Vec<Vec<u8>>,
+    }
+    impl Uart for TxMock {
+        fn send(&mut self, data: &[u8]) { self.frames.push(data.to_vec()); }
+        fn send_checked(&mut self, data: &[u8]) -> bool {
+            self.send(data);
+            !self.fail
+        }
+        fn rx(&mut self, _: &mut [u8], _: u16) -> i32 { 0 }
+        fn clear(&mut self) {}
+        fn delay_ms(&mut self, _: u32) {}
+    }
+
+    #[test]
+    fn nexus_failed_pll_tx_keeps_last_command_and_marks_unknown_until_reset() {
+        let d = nexus_driver();
+        let mut tx = TxMock::default();
+        assert!(!d.frequency_commanded(56.25));
+        assert!(d.send_hash_frequency(&mut tx, 800.0));
+        assert!(d.frequency_commanded(800.0));
+        let last = d.actual_frequency();
+        tx.fail = true;
+        assert!(!d.send_hash_frequency(&mut tx, 793.75));
+        assert_eq!(d.current_frequency(), 800.0);
+        assert_eq!(d.actual_frequency(), last);
+        assert!(d.frequency_command_failed());
+        assert!(!d.frequency_commanded(800.0));
+        assert!(!d.frequency_commanded(793.75));
+        d.reset();
+        assert!(!d.frequency_command_failed());
+        assert!(!d.frequency_commanded(56.25));
+        tx.fail = false;
+        assert!(d.send_hash_frequency(&mut tx, 62.5));
+        assert!(d.frequency_commanded(62.5));
+    }
+
+    #[test]
+    fn ticket_mask_failure_invalidates_cache_and_retries() {
+        let d = nexus_driver();
+        let mut tx = TxMock::default();
+        assert!(d.set_difficulty_mask(&mut tx, 1000));
+        assert!(d.set_difficulty_mask(&mut tx, 512));
+        assert_eq!(tx.frames.len(), 1); // same physical mask
+        tx.fail = true;
+        assert!(!d.set_difficulty_mask(&mut tx, 2048));
+        tx.fail = false;
+        assert!(d.set_difficulty_mask(&mut tx, 512));
+        assert_eq!(tx.frames.len(), 3); // previous mask must be sent again
+        assert_eq!(tx.frames[0], tx.frames[2]);
+        assert!(d.set_difficulty_mask(&mut tx, 2048));
+        assert!(d.set_difficulty_mask(&mut tx, 2048));
+        assert_eq!(tx.frames.len(), 4);
+        d.reset();
+        assert!(d.set_difficulty_mask(&mut tx, 2048));
+        assert_eq!(tx.frames.len(), 5);
+    }
+
+    #[test]
+    fn job_dispatch_reports_failed_enqueue() {
+        let d = nexus_driver();
+        let mut tx = TxMock { fail: true, ..Default::default() };
+        assert_eq!(d.send_work_checked(&mut tx, 1, 0, 0x1703_a30c, 1, &[1; 32], &[2; 32], 0x2000_0000), None);
+        tx.fail = false;
+        assert_eq!(d.send_work_checked(&mut tx, 1, 0, 0x1703_a30c, 1, &[1; 32], &[2; 32], 0x2000_0000), Some(d.chip().job_to_asic_id(1)));
+        assert_eq!(tx.frames.len(), 2);
+        assert_eq!(tx.frames[0], tx.frames[1]);
+    }
+
+    fn nexus_driver() -> Driver {
+        let d = Driver::new(Chip::Bm1373);
+        d.state().nexus_stream = true;
+        d.set_address_interval(16);
+        d
+    }
+
+    #[test]
+    fn nexus_stock_nonce_index_preserves_all_other_result_fields() {
+        let d = nexus_driver();
+        // Real AP14.3 log nonces, old IDs 0/1/2/3 respectively.
+        for (nonce, expected_index) in [
+            (0x1669_8554u32, 0), (0xbfcf_8051, 0),
+            (0x56fa_015e, 0), (0x1795_053f, 0),
+            (0x322e_960c, 1), (0x43ab_1215, 1),
+            (0x0c82_813a, 0), (0x8ccc_054f, 0),
+        ] {
+            let mut f = FRAME;
+            f[2..6].copy_from_slice(&nonce.to_le_bytes());
+            let mut expected = parse_response(Chip::Bm1373, 16, &f).unwrap();
+            expected.asic_nr = expected_index;
+            assert_eq!(d.process_work(&mut stream(&[&f])), Some(expected));
+        }
+        // All three bits are decoded, without aliasing or rejecting a nonce.
+        for index in 0..8u32 {
+            let mut f = FRAME;
+            let nonce = 0xa5a5_8003 | (index << 12);
+            f[2..6].copy_from_slice(&nonce.to_le_bytes());
+            let r = d.process_work(&mut stream(&[&f])).unwrap();
+            assert_eq!(r.nonce, nonce);
+            assert_eq!(r.asic_nr, index as i32);
+        }
+        // Register address path and the generic upstream parser stay intact.
+        assert_eq!(d.process_work(&mut stream(&[&REG])), parse_response(Chip::Bm1373, 16, &REG));
+        assert_eq!(parse_response(Chip::Bm1373, 16, &FRAME).unwrap().asic_nr, 1);
+    }
+
+    #[test]
+    fn nexus_rx_every_split_position() {
+        let d = nexus_driver();
+        let expected = super::super::nexus_result::parse_nexus_response(&FRAME);
+        for split in 1..FRAME.len() {
+            assert_eq!(d.process_work(&mut stream(&[&FRAME[..split], &FRAME[split..]])), expected);
+        }
+    }
+
+    #[test]
+    fn nexus_rx_resync_preserves_following_frames() {
+        let d = nexus_driver();
+        let mut bytes = vec![0x11, 0xaa, 0xaa, 0x13, 0x44];
+        bytes.extend(FRAME);
+        bytes.extend(REG);
+        let mut u = stream(&[&bytes]);
+        assert_eq!(d.process_work(&mut u), super::super::nexus_result::parse_nexus_response(&FRAME));
+        assert_eq!(d.process_work(&mut u), parse_response(Chip::Bm1373, 16, &REG));
+        assert!(d.process_work(&mut u).is_none());
+    }
+
+    #[test]
+    fn nexus_rx_partial_timeout_does_not_flush_next_result() {
+        let d = nexus_driver();
+        let mut u = stream(&[&FRAME[..5], &[], &REG]);
+        assert!(d.process_work(&mut u).is_none());
+        assert_eq!(d.process_work(&mut u), parse_response(Chip::Bm1373, 16, &REG));
+    }
+
+    #[test]
+    fn nexus_rx_error_and_invalid_length_do_not_flush() {
+        let d = nexus_driver();
+        let mut u = stream(&[&FRAME]);
+        u.reads.push_front(Err(100));
+        u.reads.push_front(Err(-1));
+        assert!(d.process_work(&mut u).is_none());
+        assert!(d.process_work(&mut u).is_none());
+        assert_eq!(d.process_work(&mut u), super::super::nexus_result::parse_nexus_response(&FRAME));
+    }
+
+    #[test]
+    fn nexus_rx_noise_budget_is_bounded_and_recovers() {
+        let d = nexus_driver();
+        let noise = [0x11; 32 * RESPONSE_LEN];
+        let mut u = stream(&[&noise, &FRAME]);
+        assert!(d.process_work(&mut u).is_none());
+        assert_eq!(u.calls, 32);
+        assert_eq!(d.process_work(&mut u), super::super::nexus_result::parse_nexus_response(&FRAME));
+    }
+
     #[test]
     fn mhz_formats_like_printf() {
         assert_eq!(mhz(525.0), "525.00");
@@ -515,7 +845,7 @@ pub(crate) mod api {
     #[derive(Clone, Copy)]
     pub struct CUart {
         pub ctx: *mut c_void,
-        pub send: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        pub send: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32,
         pub rx: unsafe extern "C" fn(*mut c_void, *mut u8, usize, u16) -> i32,
         pub clear: unsafe extern "C" fn(*mut c_void),
         pub delay_ms: unsafe extern "C" fn(*mut c_void, u32),
@@ -530,7 +860,11 @@ pub(crate) mod api {
     impl Uart for CUart {
         fn send(&mut self, data: &[u8]) {
             // SAFETY: a valid callback for ctx (asic_driver_new); data readable for its length
-            unsafe { (self.send)(self.ctx, data.as_ptr(), data.len()) }
+            let _ = self.send_checked(data);
+        }
+        fn send_checked(&mut self, data: &[u8]) -> bool {
+            // SAFETY: data is readable for its length; callback copies to TX.
+            unsafe { (self.send)(self.ctx, data.as_ptr(), data.len()) == data.len() as i32 }
         }
         fn rx(&mut self, buf: &mut [u8], timeout_ms: u16) -> i32 {
             // SAFETY: a valid callback for ctx (asic_driver_new); buf writable for its length

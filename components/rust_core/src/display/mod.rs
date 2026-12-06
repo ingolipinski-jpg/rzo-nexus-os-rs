@@ -3,6 +3,7 @@
 //! LVGL task (formerly `main/displays/ui_ipc.cpp`), which the HTTP server
 //! and the CAN bus send.
 
+pub mod argb;
 pub mod button;
 #[cfg(target_os = "espidf")]
 pub mod driver;

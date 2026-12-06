@@ -390,6 +390,7 @@ fn dashboard() {
             chip_error_rate: errors,
             asic_temps: temps,
             watts: s.power,
+            input_estimated: false,
             min_power: s.min_power,
             max_power: s.max_power,
             voltage: s.voltage,
@@ -611,6 +612,7 @@ fn v2_settings() {
             invert_screen: r.bool(),
             auto_screen_off: r.bool(),
             auto_screen_off_timeout: 30,
+            argb: None,
         };
         let rust = String::from_utf8(v2_settings::v2_settings(&s).serialize()).unwrap();
         rec.add(rust);

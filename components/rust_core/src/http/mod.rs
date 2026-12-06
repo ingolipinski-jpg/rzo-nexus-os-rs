@@ -13,6 +13,7 @@ pub mod reply;
 pub mod routes;
 pub mod server;
 pub mod settings;
+pub(crate) mod settings_worker;
 pub mod sources;
 pub mod v1;
 pub mod v2;

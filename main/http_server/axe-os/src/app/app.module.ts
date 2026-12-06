@@ -9,6 +9,9 @@ import { ThemeModule } from './@theme/theme.module';
 import { NbDialogModule, NbMenuModule, NbSidebarModule, NbToastrModule, NbWindowModule } from '@nebular/theme';
 import { HTTP_INTERCEPTORS, HttpClient, HttpRequest, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { TranslateHttpLoader } from '@ngx-translate/http-loader';
+import { of, retry, timeout } from 'rxjs';
+import en from '../assets/i18n/en.json';
+import de from '../assets/i18n/de.json';
 import { TranslateLoader, TranslateModule } from '@ngx-translate/core';
 import { StoreModule } from '@ngrx/store';
 import { ROOT_REDUCERS, metaReducers } from './@reducers';
@@ -44,7 +47,11 @@ export function createTranslateLoader(http: HttpClient) {
   // for local builds don't insert __COMMIT__ into the filename
   const suffix = isLocal ? '.json' : `.${commit}.json`;
 
-  return new TranslateHttpLoader(http, './assets/i18n/', suffix);
+  // Core languages travel with the content-hashed JS bundle, not an old
+  // separately cached JSON response. Other languages retain the normal loader.
+  const remote = new TranslateHttpLoader(http, './assets/i18n/', `${suffix}?rzo=ap11.6`);
+  return { getTranslation: (lang: string) => lang === 'en' ? of(en) : lang === 'de' ? of(de) :
+    remote.getTranslation(lang).pipe(timeout(8000), retry({ count: 1, delay: 2000 })) };
 }
 
 function filterInterceptorRequest(req: HttpRequest<any>): boolean {

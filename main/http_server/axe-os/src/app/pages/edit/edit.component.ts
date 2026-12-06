@@ -1,7 +1,7 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { Component, Input, OnInit, TemplateRef } from '@angular/core';
+import { Component, EventEmitter, Input, OnDestroy, OnInit, Output, TemplateRef } from '@angular/core';
 import { FormBuilder, FormGroup, Validators } from '@angular/forms';
-import { switchMap, startWith, tap, catchError, of } from 'rxjs';
+import { switchMap, startWith, tap, catchError, finalize, map, of, Subject, takeUntil, timeout } from 'rxjs';
 import { LoadingService } from '../../services/loading.service';
 import { SystemService } from '../../services/system.service';
 import { eASICModel } from '../../models/enum/eASICModel';
@@ -24,7 +24,14 @@ enum SupportLevel { Safe = 0, Advanced = 1, Pro = 2 }
   templateUrl: './edit.component.html',
   styleUrls: ['./edit.component.scss']
 })
-export class EditComponent implements OnInit {
+export class EditComponent implements OnInit, OnDestroy {
+  private readonly destroy$ = new Subject<void>();
+  public loadingSettings = false;
+  public settingsError = false;
+  public settingsErrorDetail = "";
+  @Output() settingsLoaded = new EventEmitter<ISettingsV2>();
+  public settingsWriteUnconfirmed = false;
+  public saving = false;
   public supportLevel: SupportLevel = SupportLevel.Safe;
 
   public form!: FormGroup;
@@ -41,6 +48,7 @@ export class EditComponent implements OnInit {
 
   public eASICModel = eASICModel;
   public asicModel!: eASICModel;
+  public deviceModel = '';
 
   public defaultFrequency: number = 0;
   public defaultCoreVoltage: number = 0;
@@ -140,7 +148,7 @@ export class EditComponent implements OnInit {
 
     // Deep-link from the home dashboard pencils: ?section=pool|asic scrolls to
     // the matching config card once the (async-loaded) form has rendered.
-    this.route.queryParams.subscribe(params => {
+    this.route.queryParams.pipe(takeUntil(this.destroy$)).subscribe(params => {
       const section = params['section'];
       const id = section === 'pool' ? 'cfg-pool' : section === 'asic' ? 'cfg-profiles' : null;
       if (id) this.scrollToSectionWhenReady(id);
@@ -151,9 +159,22 @@ export class EditComponent implements OnInit {
 
   /** Loads the device's settings into the form (again after a profile was applied). */
   public loadSettings(): void {
-    this.systemService.getSettingsV2(this.uri)
-      .pipe(this.loadingService.lockUIUntilComplete())
-      .subscribe((info: ISettingsV2) => {
+    if (this.loadingSettings || this.saving) return;
+    this.loadingSettings = true;
+    this.settingsError = false;
+    this.settingsErrorDetail = "";
+    this.systemService.getSettingsV2(this.uri).pipe(
+      timeout(10000),
+      map(info => {
+        if (!info?.deviceModel || !info.can || !Array.isArray(info.pools) || !info.pools[0] || !info.pools[1] || !Array.isArray(info.fans) || !info.fans[0]) {
+          throw new Error('Invalid settings response');
+        }
+        return info;
+      }),
+      takeUntil(this.destroy$),
+      finalize(() => this.loadingSettings = false),
+    ).subscribe({next: (info: ISettingsV2) => {
+        this.settingsWriteUnconfirmed = false;
         this.originalSettings = structuredClone(info);
 
         this.originalSettings["poolMode"] = info.poolMode ?? 0;
@@ -163,9 +184,10 @@ export class EditComponent implements OnInit {
 
         this.otpEnabled = !!info.otp;
         this.apActive = !!info.apActive;
-        this.hasCanExtension = !!info.can.hasExtension;
+        this.hasCanExtension = !!info.can?.hasExtension;
 
         this.asicModel = info.asicModel;
+        this.deviceModel = info.deviceModel;
 
         this.defaultFrequency = info.defaultFrequency ?? 0;
         this.defaultCoreVoltage = info.defaultCoreVoltage ?? 0;
@@ -202,6 +224,14 @@ export class EditComponent implements OnInit {
 
         // Build the form (Min/Max for volt/freq will be set dynamically right after)
         this.form = this.fb.group({
+          argbEnabled: [info.argb?.enabled ?? true],
+          argbEffect: [info.argb?.effect ?? 2, [Validators.required, Validators.min(0), Validators.max(3)]],
+          argbRed: [info.argb?.red ?? 0, [Validators.required, Validators.min(0), Validators.max(255)]],
+          argbGreen: [info.argb?.green ?? 120, [Validators.required, Validators.min(0), Validators.max(255)]],
+          argbBlue: [info.argb?.blue ?? 255, [Validators.required, Validators.min(0), Validators.max(255)]],
+          argbBrightness: [info.argb?.brightness ?? 80, [Validators.required, Validators.min(0), Validators.max(100)]],
+          argbCycle: [info.argb?.cycle ?? 900, [Validators.required, Validators.min(300), Validators.max(8000)]],
+          argbLedCount: [info.argb?.ledCount ?? 6, [Validators.required, Validators.min(6), Validators.max(12)]],
           stratumKeep: [info.stratumKeep == 1],
           canMaster: [info.can.enabled == true],
           flipScreen: [info.flipScreen == 1],
@@ -349,7 +379,20 @@ export class EditComponent implements OnInit {
           });
         }
 
-      });
+        this.settingsLoaded.emit(info);
+      }, error: (err: unknown) => {
+        this.settingsError = true;
+        this.settingsErrorDetail = err instanceof HttpErrorResponse
+          ? `GET /api/v2/settings: HTTP ${err.status}${err.status === 200 ? " (JSON parse error)" : ""}`
+          : err instanceof Error && err.name === "TimeoutError"
+            ? "GET /api/v2/settings: timeout (10 s)"
+            : "GET /api/v2/settings: invalid response";
+      }});
+  }
+
+  ngOnDestroy(): void {
+    this.destroy$.next();
+    this.destroy$.complete();
   }
 
   private updatePIDFieldStates(): void {
@@ -514,12 +557,19 @@ export class EditComponent implements OnInit {
       canMaster: !!f.canMaster,
     };
 
+    if (this.hasArgb) {
+      payload.argb = { enabled: !!f.argbEnabled, effect: Number(f.argbEffect),
+        red: Number(f.argbRed), green: Number(f.argbGreen), blue: Number(f.argbBlue),
+        brightness: Number(f.argbBrightness), cycle: Number(f.argbCycle), ledCount: Number(f.argbLedCount) };
+    }
     // WiFi password — allow empty, strip masked
     const wifiPass = f.wifiPass == null ? '' : f.wifiPass;
     if (wifiPass !== '*****') payload.wifiPass = wifiPass;
 
     return this.systemService.updateSettingsV2(this.uri, payload, totp);
   }
+
+  get hasArgb(): boolean { return this.originalSettings?.argb != null; }
 
   get requiresReboot(): boolean {
     if (!this.form || !this.originalSettings) return false;
@@ -645,7 +695,7 @@ export class EditComponent implements OnInit {
     )
       .pipe(
         switchMap(({ totp }: EnsureOtpResult) =>
-          this.systemService.restart("", totp).pipe(
+          this.systemService.restart(this.uri, totp).pipe(
             // drop session on reboot
             tap(() => this.otpAuth.clearSession()),
             this.loadingService.lockUIUntilComplete()
@@ -671,6 +721,7 @@ export class EditComponent implements OnInit {
 
   // Open warning modal unless user disabled it
   public confirmSave(dialog: TemplateRef<any>): void {
+    if (this.saving || this.loadingSettings || this.settingsError || this.settingsWriteUnconfirmed || !this.form || this.form.invalid) return;
     if (!this.localStorageService.getBool('hideUnsafeSettingsWarning') && this.hasUnsafeSettings()) {
       this.dialogRef = this.dialogService.open(dialog, { closeOnBackdropClick: false });
     } else {
@@ -697,6 +748,8 @@ export class EditComponent implements OnInit {
   }
 
   private runSaveWithOptionalOtp(): void {
+    if (this.saving || this.loadingSettings || this.settingsError || this.settingsWriteUnconfirmed || !this.form || this.form.invalid) return;
+    this.saving = true;
     this.otpAuth.ensureOtp$(
       this.uri,
       this.translate.instant('SECURITY.OTP_TITLE'),
@@ -704,15 +757,19 @@ export class EditComponent implements OnInit {
     )
       .pipe(
         switchMap(({ totp }: EnsureOtpResult) =>
-          this.updateSystem(totp).pipe(this.loadingService.lockUIUntilComplete())
+          this.updateSystem(totp).pipe(timeout(15000))
         ),
+        takeUntil(this.destroy$),
+        finalize(() => this.saving = false),
       )
       .subscribe({
         next: () => {
-          this.toastrService.success('Success!', 'Saved.');
+          this.toastrService.success(this.translate.instant('RZO.SETTINGS_ACCEPTED'), this.translate.instant('COMMON.SUCCESS'));
         },
         error: (err: HttpErrorResponse) => {
-          this.toastrService.danger('Error.', `Could not save. ${err.message}`);
+          if (err.status !== 503) this.settingsWriteUnconfirmed = true;
+          const key = err.status === 503 ? 'RZO.SETTINGS_BUSY' : 'RZO.SETTINGS_UNCONFIRMED';
+          this.toastrService.danger(this.translate.instant(key), this.translate.instant('COMMON.ERROR'));
         }
       });
   }

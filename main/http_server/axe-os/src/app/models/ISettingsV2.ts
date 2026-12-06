@@ -82,4 +82,6 @@ export interface ISettingsV2 {
     autoScreenOff: number;
     /** seconds (5 to 3600) */
     autoScreenOffTimeout?: number;
+    argb?: { enabled: boolean; effect: number; red: number; green: number; blue: number;
+             brightness: number; cycle: number; ledCount: number };
 }

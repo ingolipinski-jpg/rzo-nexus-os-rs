@@ -27,6 +27,8 @@ export interface IDashboardV2Performance {
 }
 
 export interface IDashboardV2Power {
+    /** Input power and current derived from regulator output measurements. */
+    inputEstimated?: boolean;
     watts: number;
     min: number;
     max: number;

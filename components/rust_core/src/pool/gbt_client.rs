@@ -126,6 +126,15 @@ fn call_with(rpc: &mut impl Rpc, body: &[Part]) -> Result<ajson::Json, Fail> {
     })?;
     let doc = ajson::deserialize(&answer)
         .map_err(|_| Fail::Answer(gbt_parse::Error::Syntax("not JSON")))?;
+    small_rpc_result(&doc)
+}
+
+/// The small RPC calls above use id 1. Missing result is not JSON null:
+/// especially for submitblock, only an explicit null means success.
+fn small_rpc_result(doc: &ajson::Json) -> Result<ajson::Json, Fail> {
+    if doc.get("id").as_int() != Some(1) {
+        return Err(Fail::Answer(gbt_parse::Error::Field("id")));
+    }
     let error = doc.get("error");
     if !error.is_null() {
         let msg = error.get("message").as_cstr().unwrap_or(b"error");
@@ -133,7 +142,12 @@ fn call_with(rpc: &mut impl Rpc, body: &[Part]) -> Result<ajson::Json, Fail> {
             String::from_utf8_lossy(msg).into_owned(),
         )));
     }
-    Ok(doc.get("result").clone())
+    let ajson::Json::Obj(members) = doc else {
+        return Err(Fail::Answer(gbt_parse::Error::Field("result")));
+    };
+    members.iter().find(|(k, _)| k.as_slice() == b"result")
+        .map(|(_, v)| v.clone())
+        .ok_or(Fail::Answer(gbt_parse::Error::Field("result")))
 }
 
 /// A block hash from its display-order hex, in internal order.
@@ -246,7 +260,15 @@ pub fn submit_block(rpc: &mut impl Rpc, block: &Block) -> Result<Option<String>,
     body.extend(block.parts().map(Part::Hex));
     body.push(Part::Raw(br#""]}"#));
     let r = call_with(rpc, &body)?;
-    Ok(r.as_cstr().map(|s| String::from_utf8_lossy(s).into_owned()))
+    submit_result(&r)
+}
+
+fn submit_result(r: &ajson::Json) -> Result<Option<String>, Fail> {
+    match r {
+        ajson::Json::Null => Ok(None),
+        ajson::Json::Str(s) => Ok(Some(String::from_utf8_lossy(s).into_owned())),
+        _ => Err(Fail::Answer(gbt_parse::Error::Field("submitblock result"))),
+    }
 }
 
 /// The pool difficulty for the job pipeline: the network difficulty (so
@@ -777,6 +799,30 @@ mod tests {
             false
         }));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn rpc_response_requires_matching_id_and_explicit_result() {
+        for bad in [
+            br#"{}"#.as_slice(),
+            br#"{"id":1,"error":null}"#,
+            br#"{"id":2,"result":null,"error":null}"#,
+            br#"{"id":1,"result":null,"error":{"code":-1,"message":"failed"}}"#,
+        ] {
+            assert!(small_rpc_result(&ajson::deserialize(bad).unwrap()).is_err());
+        }
+        let doc = ajson::deserialize(br#"{"id":1,"result":null,"error":null}"#).unwrap();
+        assert!(small_rpc_result(&doc).unwrap().is_null());
+    }
+
+    #[test]
+    fn submitblock_only_explicit_null_means_accepted() {
+        assert!(matches!(submit_result(&ajson::Json::Null), Ok(None)));
+        assert!(matches!(submit_result(&ajson::Json::Str(b"duplicate".to_vec())),
+            Ok(Some(s)) if s == "duplicate"));
+        for bad in [ajson::Json::Bool(true), ajson::Json::Arr(vec![]), ajson::Json::Obj(vec![])] {
+            assert!(submit_result(&bad).is_err());
+        }
     }
 
     /// A node: the best block, a template per block, submitblock answers.

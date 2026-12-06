@@ -17,7 +17,7 @@ use core::ffi::CStr;
 use std::sync::Mutex;
 
 use crate::log::log;
-use crate::mining::{nonce_difficulty, reversed, swap_words};
+use crate::mining::{hash_difficulty, is_block_candidate, nonce_hash, reversed, swap_words};
 use crate::util::cutil::fixed;
 
 const TAG: &CStr = c"can_slave";
@@ -230,8 +230,19 @@ impl Slave {
             );
             return true;
         };
-        let diff = job_difficulty(&job, nonce, rolled_version);
-        let send = diff >= pool_diff as f64;
+        // The CAN payload has no negotiated version mask. Forward ambiguous
+        // versions rather than losing a candidate to a wrong local hash.
+        let base = u32::from_le_bytes(job[78..82].try_into().unwrap());
+        if (base ^ rolled_version) & 0x1fff_e000 != 0 {
+            return true;
+        }
+        let Some(hash) = job_hash(&job, nonce, rolled_version) else {
+            // Let the master verify if the local accelerator failed.
+            return true;
+        };
+        let diff = hash_difficulty(&hash);
+        let bits = u32::from_le_bytes(job[6..10].try_into().unwrap());
+        let send = is_block_candidate(&hash, bits) || diff >= pool_diff as f64;
         log!(
             Info,
             TAG,
@@ -248,12 +259,16 @@ impl Slave {
 /// order); the chips return the rolled bits, combined with the job's
 /// version.
 pub fn job_difficulty(job: &[u8; JOB_LEN], nonce: u32, rolled_version: u32) -> f64 {
+    job_hash(job, nonce, rolled_version).map_or(0.0, |hash| hash_difficulty(&hash))
+}
+
+fn job_hash(job: &[u8; JOB_LEN], nonce: u32, rolled_version: u32) -> Option<[u8; 32]> {
     let field = |at: usize| -> [u8; 32] { job[at..at + 32].try_into().unwrap() };
     let le = |at: usize| u32::from_le_bytes(job[at..at + 4].try_into().unwrap());
     let merkle = swap_words(&reversed(&field(14)));
     let prev = swap_words(&reversed(&field(46)));
-    nonce_difficulty(
-        rolled_version ^ le(78),
+    nonce_hash(
+        crate::mining::rolled_header_version(le(78), 0x1fff_e000, rolled_version),
         &prev,
         &merkle,
         le(10),
@@ -407,6 +422,8 @@ mod tests {
         payload[JOB_LEN..].copy_from_slice(&u32::MAX.to_le_bytes());
         send(&mut s, ID_JOB_BASE, &payload, 20);
         assert!(!s.check_nonce(7, 1, 0));
+        // An unknown negotiated mask must not discard a possible candidate.
+        assert!(s.check_nonce(7, 1, 0x2000));
     }
 
     #[test]
@@ -421,7 +438,7 @@ mod tests {
         job[14..46].copy_from_slice(&reversed(&swap_words(&merkle)));
         job[46..78].copy_from_slice(&reversed(&swap_words(&prev)));
         job[78..82].copy_from_slice(&0x2000_0000u32.to_le_bytes());
-        let expected = nonce_difficulty(0x2000_2000, &prev, &merkle, 0x66f0_0000, 0x1703_a30c, 42);
+        let expected = crate::mining::nonce_difficulty(0x2000_2000, &prev, &merkle, 0x66f0_0000, 0x1703_a30c, 42);
         assert_eq!(job_difficulty(&job, 42, 0x2000), expected);
     }
 }

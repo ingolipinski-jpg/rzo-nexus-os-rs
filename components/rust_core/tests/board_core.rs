@@ -130,3 +130,21 @@ fn pmbus_faults() {
     );
     rec.finish();
 }
+
+#[test]
+fn nexus_powered_status_requires_all_reads_and_no_fault() {
+    use rust_core::board::board_core::{error, nexus_pmbus_fault};
+    assert_eq!(nexus_pmbus_fault(0, 0, 0, 0, 0), (error::NONE, 0));
+    for i in 0..5 {
+        let mut r = [0; 5];
+        r[i] = 0xff;
+        assert_eq!(nexus_pmbus_fault(r[0], r[1], r[2], r[3], r[4]).0, error::PSU_FAULT);
+    }
+    for b in [0x40, 0x02, 0x42] {
+        assert_eq!(nexus_pmbus_fault(b, 0, 0, 0, 0).0, error::PSU_FAULT);
+    }
+    assert_eq!(nexus_pmbus_fault(0, 0x80, 0, 0, 0).0, error::IOUT_OC_FAULT);
+    assert_eq!(nexus_pmbus_fault(0, 0, 0x80, 0, 0).0, error::VOUT_FAULT);
+    assert_eq!(nexus_pmbus_fault(0, 0, 0, 0x10, 0).0, error::PSU_FAULT);
+    assert_eq!(nexus_pmbus_fault(0, 0, 0, 0, 0x80).0, error::VREG_TEMP_FAULT);
+}

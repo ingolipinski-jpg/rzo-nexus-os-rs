@@ -121,7 +121,7 @@ fn main() {
         let work =
             gbt::Work::new(t.clone(), &payout, b"/nerd-os-rs/", &EXTRANONCE1, 4).expect("work");
         let job = work.job(1);
-        let target = gbt::target(t.bits);
+        let target = gbt::target(t.bits).expect("valid compact target");
         let mut found = None;
         'search: for counter in 0u32.. {
             let ext = ExtendedJob {

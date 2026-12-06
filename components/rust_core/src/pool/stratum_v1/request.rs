@@ -62,12 +62,22 @@ pub fn submit(
     nonce: u32,
     version: u32,
 ) -> Vec<u8> {
+    submit_with_bits(id, user, job_id, extranonce_2, ntime, nonce, Some(version))
+}
+
+pub fn submit_with_bits(
+    id: i32, user: &[u8], job_id: &[u8], extranonce_2: &[u8],
+    ntime: u32, nonce: u32, bits: Option<u32>,
+) -> Vec<u8> {
     request(id, "mining.submit", |out| {
         for s in [user, job_id, extranonce_2] {
             quoted(out, s);
             out.extend(b", ");
         }
-        let _ = write!(out, r#""{ntime:08x}", "{nonce:08x}", "{version:08x}""#);
+        let _ = write!(out, r#""{ntime:08x}", "{nonce:08x}""#);
+        if let Some(version) = bits {
+            let _ = write!(out, r#", "{version:08x}""#);
+        }
     })
 }
 
@@ -83,6 +93,13 @@ mod tests {
 
     fn s(v: Vec<u8>) -> String {
         String::from_utf8(v).unwrap()
+    }
+
+    #[test]
+    fn submit_without_extension_has_five_parameters() {
+        let r = submit_with_bits(9, b"u", b"j", b"00", 1, 2, None);
+        let v: serde_json::Value = serde_json::from_slice(&r).unwrap();
+        assert_eq!(v["params"].as_array().unwrap().len(), 5);
     }
 
     #[test]

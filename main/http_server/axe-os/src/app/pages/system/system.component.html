@@ -81,6 +81,26 @@
           <td><b>{{ 'SYSTEM.VERSION' | translate }}:</b></td>
           <td>{{ info.version }}</td>
         </tr>
+        <ng-container *ngIf="info.hardware as hw">
+          <tr><td colspan="2"><b>RZO · Hardware</b></td></tr>
+          <tr><td>CPU (build target)</td><td>{{ hw.processor }}</td></tr>
+          <tr><td>Flash / PSRAM</td><td>
+            {{ hw.flashBytes === null ? '—' : (hw.flashBytes / 1048576) + ' MiB' }} /
+            {{ hw.psramBytes === null ? '—' : (hw.psramBytes / 1048576) + ' MiB' }}
+          </td></tr>
+          <tr><td>BM1373</td><td>{{ hw.detectedAsics }} / {{ hw.expectedAsics }} · {{ hw.asicInitialized ? 'Initialized' : 'Not initialized' }}</td></tr>
+          <tr><td>TPS546</td><td>{{ hw.tps546IdConfirmed ? 'ID confirmed' : 'ID not confirmed' }}</td></tr>
+          <tr *ngFor="let t of hw.temperatures; let i = index">
+            <td>{{ i === 0 ? 'ASIC board · 0x48' : 'VR board · 0x49' }}</td>
+            <td>{{ t === null ? 'Unreadable' : t + ' °C' }}</td>
+          </tr>
+          <tr *ngFor="let fan of hw.fans; let i = index">
+            <td>EMC2302 · Fan {{ i + 1 }}</td>
+            <td>{{ fan.status }}{{ fan.rpm === null ? '' : ' · ' + fan.rpm + ' RPM' }}</td>
+          </tr>
+          <tr><td>W5500</td><td>{{ hw.ethernetDetected ? 'Detected' : 'Not confirmed' }} · {{ hw.ethernetLink ? 'Link up' : 'No link' }} · {{ hw.ethernetHasIp ? 'IP assigned' : 'No IP' }}</td></tr>
+          <tr><td>WiFi</td><td>{{ hw.wifiHasIp ? 'IP assigned' : 'No IP' }}</td></tr>
+        </ng-container>
         <!-- Collaboration trigger: only for NerdQX -->
         <tr *ngIf="info.deviceModel === 'NerdQX'">
           <td></td>

@@ -90,12 +90,25 @@ fn profiles_match_the_former_constructors() {
 }
 
 /// The board numbers of the C API (`board_profile()`): 11 is the Q1373,
-/// outside 0..12 none.
+/// 12 is NexusS1_2; outside 0..13 none.
 #[test]
 fn board_numbers() {
     let p = profile(BoardId::from_int(11).unwrap(), &Detect::default());
     assert_eq!(s(p.device_model), "Q1373");
-    for b in [-1, 12, 1000] {
+    assert_eq!(BoardId::from_int(12), Some(BoardId::NexusS1_2));
+    for b in [-1, 13, 1000] {
         assert!(BoardId::from_int(b).is_none());
     }
+}
+
+#[test]
+fn nexus_profile_has_native_total_rail_and_chip_count() {
+    let p = profile(BoardId::NexusS1_2, &Detect::default());
+    assert_eq!(s(p.device_model), "NexusS1_2");
+    assert_eq!(s(p.asic_model), "BM1373");
+    assert_eq!((p.asic_count, p.default_frequency, p.default_voltage_mv), (2, 800, 2350));
+    assert_eq!((p.job_interval_ms, p.num_fans, p.num_temp_sensors), (500, 2, 1));
+    assert_eq!((p.abs_min_voltage_mv, p.abs_max_voltage_mv), (1800, 2600));
+    assert_eq!(p.max_current_a, 15.0);
+    assert_eq!(s(p.default_theme), "cosmic");
 }

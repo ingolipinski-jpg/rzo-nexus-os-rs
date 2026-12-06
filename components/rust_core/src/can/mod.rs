@@ -22,7 +22,7 @@ use crate::idf::twai::{self, Message};
 use crate::idf::{ms_to_ticks, EspErr, ESP_OK};
 use crate::log::log;
 use crate::mining::jobs::JOB_TABLES;
-use crate::mining::nonce_difficulty;
+use crate::mining::{hash_difficulty, is_block_candidate, nonce_hash};
 
 const TAG: &CStr = c"can";
 const TAG_SENDER: &CStr = c"can_sender";
@@ -366,15 +366,19 @@ fn handle_nonce(slave_id: u8, nonce: u32, rolled_version: u32, job_id: u8) {
         );
         return;
     };
-    let version = rolled_version | j.version;
-    let diff = nonce_difficulty(
+    let version = crate::mining::rolled_header_version(j.version, j.version_mask, rolled_version);
+    let Some(hash) = nonce_hash(
         version,
         &j.prev_block_hash,
         &j.merkle_root,
         j.ntime,
         j.target,
         nonce,
-    );
+    ) else {
+        log!(Error, TAG_MASTER, "SHA256d failed for slave result");
+        return;
+    };
+    let diff = hash_difficulty(&hash);
     let pool_str = if j.pool_id != 0 { "Sec" } else { "Pri" };
     let max = board_info().max_difficulty;
     log!(
@@ -386,7 +390,7 @@ fn handle_nonce(slave_id: u8, nonce: u32, rolled_version: u32, job_id: u8) {
     );
 
     // the share history needs the slave's chip number, which is not sent
-    if diff >= j.pool_diff as f64 {
+    if is_block_candidate(&hash, j.target) || diff >= j.pool_diff as f64 {
         if let Some(m) = crate::pool::manager::get() {
             m.submit_share(
                 (j.pool_id & 1) as usize,
@@ -400,7 +404,7 @@ fn handle_nonce(slave_id: u8, nonce: u32, rolled_version: u32, job_id: u8) {
         }
     }
     crate::pool::manager::api::pool_mgr_check_best_diff(j.pool_id, diff, j.target);
-    crate::pool::manager::api::pool_mgr_check_found_block(j.pool_id, diff, j.target);
+    crate::pool::manager::api::pool_mgr_check_found_block(j.pool_id, diff, j.target, &hash);
 }
 
 fn master_loop() -> ! {

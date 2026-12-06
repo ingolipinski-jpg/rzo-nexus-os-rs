@@ -10,8 +10,9 @@
 //! the C++ code switched `miningInfo[pool]` between its instances.
 
 use core::ffi::{c_char, c_int, CStr};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::ffi::CString;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::log::log;
 use crate::mining::JobHashes;
@@ -75,22 +76,46 @@ fn c_string(bytes: &[u8]) -> CString {
 /// and extranonce2 (the `bm_job`'s string fields point at them).
 pub struct Job {
     bm: BmJob,
+    strings: Arc<JobStrings>,
+    generation: u64,
+    work_epoch: u32,
+}
+
+struct JobStrings {
     job_id: CString,
     extranonce2: CString,
 }
 
-// SAFETY: the only pointers in `bm` point into the job's own strings, which
-// move with it (their heap buffers stay where they are).
+// Unique for each built job, not the small, repeatedly reused ASIC wire ID.
+static JOB_GENERATION: Mutex<u64> = Mutex::new(0);
+// Incremented while holding WORK, before invalidating the tables. Atomics
+// let a table check a job's epoch while holding only its own mutex.
+static WORK_EPOCHS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+fn epoch(pool: c_int) -> Option<u32> {
+    WORK_EPOCHS
+        .get(usize::try_from(pool).ok()?)
+        .map(|e| e.load(Ordering::Acquire))
+}
+
+// SAFETY: the C view only points into immutable, shared strings. Their
+// buffers remain alive for every Job clone; no caller writes through them.
 unsafe impl Send for Job {}
 
 impl Job {
     fn new(mut bm: BmJob, job_id: CString, extranonce2: CString) -> Self {
         bm.jobid = job_id.as_ptr() as *mut c_char;
         bm.extranonce2 = extranonce2.as_ptr() as *mut c_char;
+        let generation = {
+            let mut next = JOB_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+            *next = next.wrapping_add(1);
+            *next
+        };
         Self {
             bm,
-            job_id,
-            extranonce2,
+            strings: Arc::new(JobStrings { job_id, extranonce2 }),
+            generation,
+            work_epoch: epoch(bm.pool_id).unwrap_or(0),
         }
     }
 
@@ -115,11 +140,23 @@ impl Job {
     }
 
     pub fn job_id(&self) -> &CStr {
-        &self.job_id
+        &self.strings.job_id
     }
 
     pub fn extranonce2(&self) -> &CStr {
-        &self.extranonce2
+        &self.strings.extranonce2
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        epoch(self.pool_id) == Some(self.work_epoch)
+    }
+
+    pub(crate) fn same_epoch(&self, other: &Self) -> bool {
+        self.pool_id == other.pool_id && self.work_epoch == other.work_epoch
     }
 }
 
@@ -132,7 +169,14 @@ impl core::ops::Deref for Job {
 
 impl Clone for Job {
     fn clone(&self) -> Self {
-        Self::new(self.bm, self.job_id.clone(), self.extranonce2.clone())
+        // Preserve the dispatch identity and the immutable C-string buffers.
+        // No heap allocation or string copy on the nonce-result hot path.
+        Self {
+            bm: self.bm,
+            strings: Arc::clone(&self.strings),
+            generation: self.generation,
+            work_epoch: self.work_epoch,
+        }
     }
 }
 
@@ -152,24 +196,45 @@ impl Table {
         f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Stores `job` under `id`, replacing the job still in the slot.
-    pub fn store(&self, job: Job, id: u8) {
+    /// Registers `job` under `id` only if no clean/invalidate event has
+    /// superseded its work. A concurrent clean either rejects the store or
+    /// clears it afterwards; an old build cannot resurrect cleared work.
+    pub fn store(&self, job: Job, id: u8) -> bool {
         if id as usize >= MAX_ASIC_JOBS {
-            // not reachable: the drivers send IDs below 0x80
-            return;
+            return false;
         }
         self.with(|t| {
+            if !job.is_current() {
+                return false;
+            }
             if t.is_empty() {
                 t.resize_with(MAX_ASIC_JOBS, || None);
             }
             t[id as usize] = Some(job);
-        });
+            true
+        })
     }
 
     /// A copy of the job sent with `id` (the ID comes from a chip or a CAN
     /// frame, 0..255).
     pub fn clone_job(&self, id: u8) -> Option<Job> {
-        self.with(|t| t.get(id as usize).cloned().flatten())
+        self.with(|t| {
+            t.get(id as usize)
+                .and_then(Option::as_ref)
+                .filter(|j| j.is_current())
+                .cloned()
+        })
+    }
+
+    /// Remove only the failed dispatch, never a newer occupant of its ID.
+    pub(crate) fn remove_dispatch(&self, id: u8, generation: u64) {
+        self.with(|t| {
+            if let Some(slot) = t.get_mut(id as usize) {
+                if slot.as_ref().is_some_and(|j| j.generation() == generation) {
+                    *slot = None;
+                }
+            }
+        });
     }
 
     /// Drops the jobs of `pool`; how many there were.
@@ -189,6 +254,7 @@ impl Table {
 
 pub static JOB_TABLES: [Table; TABLES] = [const { Table::new() }; TABLES];
 
+#[cfg(test)]
 fn master() -> &'static Table {
     &JOB_TABLES[0]
 }
@@ -216,6 +282,7 @@ struct V1 {
     /// the next notify)
     active_difficulty: u32,
     version_mask: u32,
+    version_negotiated: bool,
 }
 
 impl V1 {
@@ -235,6 +302,7 @@ impl V1 {
             difficulty: 8192,
             active_difficulty: 8192,
             version_mask: 0,
+            version_negotiated: false,
         }
     }
 
@@ -252,6 +320,8 @@ impl V1 {
         self.ntime = 0;
         self.extranonce = None;
         self.next_extranonce = None;
+        self.version_mask = 0;
+        self.version_negotiated = false;
         self.job_id = None;
         self.coinbase_1 = None;
         self.coinbase_2 = None;
@@ -323,6 +393,7 @@ struct Standard {
     version_mask: u32,
     difficulty: u32,
     sent: bool,
+    sent_generation: Option<u64>,
 }
 
 impl Standard {
@@ -511,6 +582,15 @@ impl PoolWork {
 
 static WORK: Mutex<[PoolWork; 2]> = Mutex::new([PoolWork::new(), PoolWork::new()]);
 
+/// Must be called under WORK: publishes the invalidation before clearing
+/// every local/CAN job table. Non-clean notifications keep the same epoch.
+fn abandon_locked(pool: c_int) {
+    WORK_EPOCHS[pool as usize].fetch_add(1, Ordering::AcqRel);
+    for table in &JOB_TABLES {
+        table.clean(pool);
+    }
+}
+
 fn with_pool<T>(pool: c_int, f: impl FnOnce(&mut PoolWork) -> T) -> Option<T> {
     let i = usize::try_from(pool).ok().filter(|&i| i < 2)?;
     let mut w = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -539,10 +619,12 @@ pub static TRIGGERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 
 /// `mining.notify`; `abandon` drops the pool's jobs first.
 pub fn v1_notify(pool: c_int, notify: &MiningNotify, abandon: bool) {
-    if abandon {
-        master().clean(pool);
-    }
-    with_pool(pool, |w| w.v1().notify(notify));
+    with_pool(pool, |w| {
+        if abandon {
+            abandon_locked(pool);
+        }
+        w.v1().notify(notify);
+    });
     trigger();
 }
 
@@ -558,7 +640,17 @@ pub fn v1_set_difficulty(pool: c_int, difficulty: u32) -> bool {
 }
 
 pub fn v1_set_version_mask(pool: c_int, mask: u32) {
-    with_pool(pool, |w| w.v1().version_mask = mask);
+    with_pool(pool, |w| {
+        let v1 = w.v1();
+        v1.version_mask = mask & 0x1fff_e000;
+        v1.version_negotiated = true;
+    });
+    trigger();
+}
+
+/// Current mask: Some(0) is negotiated; None is not.
+pub fn v1_version_mask(pool: c_int) -> Option<u32> {
+    with_pool(pool, |w| w.v1.version_negotiated.then_some(w.v1.version_mask)).flatten()
 }
 
 /// The subscribe result's extranonce.
@@ -588,6 +680,9 @@ pub fn sv2_standard(
     difficulty: u32,
 ) {
     let ok = with_pool(pool, |w| {
+        if clean {
+            abandon_locked(pool);
+        }
         w.standard = Some(Standard {
             job_id: job.job_id,
             version: job.version,
@@ -598,14 +693,12 @@ pub fn sv2_standard(
             version_mask,
             difficulty,
             sent: false,
+            sent_generation: None,
         });
         w.active = Active::Standard;
     });
     if ok.is_none() {
         return;
-    }
-    if clean {
-        master().clean(pool);
     }
     log!(
         Info,
@@ -632,6 +725,9 @@ pub fn sv2_extended(
     job.extranonce_prefix.truncate(32);
     let job_id = job.job_id;
     let ok = with_pool(pool, |w| {
+        if clean {
+            abandon_locked(pool);
+        }
         w.extended = Some(Extended {
             job_id: job.job_id,
             version: job.version,
@@ -650,9 +746,6 @@ pub fn sv2_extended(
     });
     if ok.is_none() {
         return;
-    }
-    if clean {
-        master().clean(pool);
     }
     log!(
         Info,
@@ -695,8 +788,11 @@ pub fn sv2_set_difficulty(pool: c_int, difficulty: u32) {
 
 /// The pool's work is no longer valid (disconnected, switched away).
 pub fn invalidate(pool: c_int) {
-    with_pool(pool, PoolWork::invalidate);
-    master().clean(pool);
+    with_pool(pool, |w| {
+        abandon_locked(pool);
+        w.invalidate();
+    });
+    trigger();
 }
 
 /// Bits of `pool`'s extranonce2 the counter fills: its width, at most 32.
@@ -728,7 +824,46 @@ pub fn build(
             );
         }
         let asic_diff = select_diff(w.active_difficulty());
-        w.build(extranonce2).map(|b| Job::built(b, pool, asic_diff))
+        let job = Job::built(w.build(extranonce2)?, pool, asic_diff);
+        if matches!(w.active, Active::Standard) {
+            if let Some(s) = &mut w.standard {
+                s.sent_generation = Some(job.generation());
+            }
+        }
+        Some(job)
+    })
+    .flatten()
+}
+
+/// A failed local dispatch must not consume the one-shot standard-channel
+/// job. The generation prevents an older failure reopening newer work.
+pub(crate) fn retry_failed_dispatch(job: &Job) {
+    with_pool(job.pool_id, |w| {
+        if job.is_current() && matches!(w.active, Active::Standard) {
+            if let Some(s) = &mut w.standard {
+                if s.sent_generation == Some(job.generation()) {
+                    s.sent = false;
+                    s.sent_generation = None;
+                }
+            }
+        }
+    });
+}
+
+/// Build CAN work only while the original local dispatch epoch is current.
+/// The test and the build are under the same WORK mutex, so a clean event
+/// cannot make this consume a job from a new epoch.
+pub(crate) fn build_for_epoch(
+    master: &Job,
+    extranonce2: u32,
+    select_diff: impl FnOnce(u32) -> u32,
+) -> Option<Job> {
+    with_pool(master.pool_id, |w| {
+        if !master.is_current() || !w.is_valid() {
+            return None;
+        }
+        let asic_diff = select_diff(w.active_difficulty());
+        w.build(extranonce2).map(|b| Job::built(b, master.pool_id, asic_diff))
     })
     .flatten()
 }
@@ -742,6 +877,9 @@ pub(crate) mod test_support {
 
     pub(crate) fn reset() {
         *WORK.lock().unwrap_or_else(|e| e.into_inner()) = [PoolWork::new(), PoolWork::new()];
+        for epoch in &WORK_EPOCHS {
+            epoch.fetch_add(1, Ordering::AcqRel);
+        }
         for t in &JOB_TABLES {
             t.with(Vec::clear);
         }
@@ -858,6 +996,28 @@ mod tests {
     }
 
     #[test]
+    fn failed_standard_dispatch_is_retryable_without_reopening_new_work() {
+        let _s = serial();
+        sv2_standard(0, &std_job(42), false, 0x1fffe000, 1024);
+        let first = build(0, 0, false, |d| d).unwrap();
+        assert!(build(0, 1, false, |d| d).is_none());
+        retry_failed_dispatch(&first);
+        let retry = build(0, 1, false, |d| d).unwrap();
+        assert_eq!(retry.job_id(), c"42");
+        retry_failed_dispatch(&first);
+        assert!(build(0, 2, false, |d| d).is_none());
+        sv2_standard(0, &std_job(43), true, 0x1fffe000, 1024);
+        let newer = build(0, 2, false, |d| d).unwrap();
+        retry_failed_dispatch(&retry);
+        assert!(build(0, 3, false, |d| d).is_none());
+        master().store(newer.clone(), 8);
+        master().remove_dispatch(8, retry.generation());
+        assert_eq!(master().clone_job(8).unwrap().generation(), newer.generation());
+        master().remove_dispatch(8, newer.generation());
+        assert!(master().clone_job(8).is_none());
+    }
+
+    #[test]
     fn extended_job_builds_per_extranonce2() {
         let _s = serial();
         let ext = ExtendedJob {
@@ -893,6 +1053,9 @@ mod tests {
         // moved and cloned: the C view still points at the job's own strings
         let moved = vec![job];
         let copy = moved[0].clone();
+        assert_eq!(copy.generation(), moved[0].generation());
+        assert_eq!(copy.job_id().as_ptr(), moved[0].job_id().as_ptr());
+        assert_eq!(copy.extranonce2().as_ptr(), moved[0].extranonce2().as_ptr());
         drop(moved);
         assert_eq!(copy.bm.jobid as *const c_char, copy.job_id().as_ptr());
         assert_eq!(
@@ -937,5 +1100,112 @@ mod tests {
         master().store(build(0, 0, false, |d| d).unwrap(), 2);
         v1_notify(0, &n, true);
         assert!(master().clone_job(2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod rzo_mask_tests {
+    use super::*;
+    #[test]
+    fn mask_is_connection_scoped_and_zero_can_be_negotiated() {
+        let _g = test_support::fresh();
+        assert_eq!(v1_version_mask(0), None);
+        v1_set_version_mask(0, 0);
+        assert_eq!(v1_version_mask(0), Some(0));
+        v1_set_version_mask(0, 0x1fffe000);
+        assert_eq!(v1_version_mask(0), Some(0x1fffe000));
+        assert_eq!(v1_version_mask(1), None);
+        invalidate(0);
+        assert_eq!(v1_version_mask(0), None);
+    }
+}
+
+#[cfg(test)]
+mod rzo_epoch_tests {
+    use super::*;
+
+    fn notify(id: &[u8]) -> MiningNotify {
+        MiningNotify {
+            job_id: id.to_vec(),
+            coinbase_1: b"01".to_vec(),
+            coinbase_2: b"02".to_vec(),
+            ntime: 1,
+            version: 0x20000000,
+            target: 0x1d00ffff,
+            ..Default::default()
+        }
+    }
+
+    fn v1(pool: c_int) {
+        v1_set_extranonce(pool, Some(b"aa"), 4);
+        v1_notify(pool, &notify(b"old"), false);
+    }
+
+    #[test]
+    fn clean_cannot_resurrect_a_prebuilt_job_in_any_table() {
+        let _g = test_support::fresh();
+        v1(0);
+        v1(1);
+        let old = build(0, 0, false, |d| d).unwrap();
+        let other = build(1, 0, false, |d| d).unwrap();
+        for t in &JOB_TABLES {
+            assert!(t.store(old.clone(), 8));
+            assert!(t.store(other.clone(), 16));
+        }
+        v1_notify(0, &notify(b"new"), true);
+        for t in &JOB_TABLES {
+            assert!(t.clone_job(8).is_none());
+            assert!(t.clone_job(16).is_some());
+            assert!(!t.store(old.clone(), 8));
+        }
+        let new = build(0, 1, false, |d| d).unwrap();
+        assert!(!old.same_epoch(&new));
+        assert!(master().store(new, 8));
+        assert_eq!(master().clone_job(8).unwrap().job_id(), c"new");
+    }
+
+    #[test]
+    fn nonclean_jobs_remain_valid_until_disconnect() {
+        let _g = test_support::fresh();
+        v1(0);
+        let old = build(0, 0, false, |d| d).unwrap();
+        v1_notify(0, &notify(b"new"), false);
+        let new = build(0, 1, false, |d| d).unwrap();
+        assert!(old.same_epoch(&new));
+        assert!(master().store(old.clone(), 8));
+        assert!(master().store(new.clone(), 16));
+        invalidate(0);
+        assert!(master().clone_job(8).is_none());
+        assert!(master().clone_job(16).is_none());
+        assert!(!master().store(new, 16));
+        assert!(!old.is_current());
+    }
+
+    #[test]
+    fn sv2_and_gbt_clean_invalidate_old_local_and_can_work() {
+        let _g = test_support::fresh();
+        let ext = |id| crate::pool::stratum_v2::session::ExtendedJob {
+            job_id: id, version: 0x20000000, prev_hash: [0; 32],
+            ntime: 1, nbits: 0x1d00ffff, merkle_path: Vec::new(),
+            coinbase_prefix: Vec::new(), coinbase_suffix: Vec::new(),
+            extranonce_prefix: Vec::new(),
+        };
+        sv2_extended(0, ext(1), false, 4, 0x1fffe000, 512);
+        let old = build(0, 0, false, |d| d).unwrap();
+        assert!(JOB_TABLES[2].store(old.clone(), 8));
+        sv2_extended(0, ext(2), true, 4, 0x1fffe000, 512);
+        assert!(JOB_TABLES[2].clone_job(8).is_none());
+        assert!(!master().store(old, 8));
+        let new = build(0, 1, false, |d| d).unwrap();
+        assert!(master().store(new.clone(), 8));
+        let standard = crate::pool::stratum_v2::session::StandardJob {
+            job_id: 3, version: 0x20000000, merkle_root: [1; 32],
+            prev_hash: [2; 32], ntime: 2, nbits: 0x1d00ffff,
+        };
+        sv2_standard(0, &standard, true, 0x1fffe000, 512);
+        assert!(build_for_epoch(&new, 0, |d| d).is_none());
+        assert!(!master().store(new, 8));
+        assert!(master().clone_job(8).is_none());
+        assert!(master().store(build(0, 0, false, |d| d).unwrap(), 8));
     }
 }

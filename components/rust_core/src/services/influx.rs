@@ -57,6 +57,7 @@ pub struct Stats {
     pub total_blocks_found: i64,
     pub duplicate_hashes: i64,
     pub pwr: [f32; 6],
+    pub input_estimated: bool,
     pub fan_pwm: [f32; 2],
     pub fan_rpm: [f32; 2],
     pub last_ping_rtt: f32,
@@ -83,11 +84,16 @@ fn accum<T>(f: impl FnOnce(&mut Accum) -> T) -> T {
         .get_or_insert_with(Accum::default))
 }
 
-/// Averages the samples into `s`; false if there were none. Values without
-/// samples keep their previous value.
+/// Averages the current interval only. Missing groups are marked unknown
+/// and omitted from line protocol rather than repeating old measurements.
 fn flush(s: &mut Stats) -> bool {
     accum(|a| {
-        let have = a.pwr_count + a.temp_count + a.fan_count > 0;
+        let have = a.pwr_count > 0 || a.temp_count > 0 || a.fan_count > 0;
+        s.pwr = [f32::NAN; 6];
+        s.temp = f32::NAN;
+        s.temp2 = f32::NAN;
+        s.fan_pwm = [f32::NAN; 2];
+        s.fan_rpm = [f32::NAN; 2];
         if a.pwr_count > 0 {
             let n = a.pwr_count as f64;
             for (dst, sum) in s.pwr.iter_mut().zip(a.pwr) {
@@ -119,8 +125,8 @@ pub fn line(prefix: &str, s: &Stats) -> String {
             c => vec![c],
         })
         .collect();
-    format!(
-        "{measurement} temperature={},temperature2={},\
+    let fields = format!(
+        "temperature={},temperature2={},\
          hashing_speed={},hashing_speed_1m={},invalid_shares=0,valid_shares=0,uptime={},\
          best_difficulty={},total_best_difficulty={},pool_errors={},\
          accepted={},not_accepted={},total_uptime={},blocks_found={},\
@@ -153,7 +159,23 @@ pub fn line(prefix: &str, s: &Stats) -> String {
         f(s.fan_rpm[0]),
         f(s.fan_pwm[1]),
         f(s.fan_rpm[1]),
-    )
+    );
+    // All field names are fixed; only numeric values are formatted above.
+    // Influx line protocol cannot represent NaN or infinity as floats.
+    let mut out = measurement;
+    out.push(' ');
+    let mut first = true;
+    for field in fields.split(',') {
+        let value = field.split_once('=').map(|(_, v)| v).unwrap_or("");
+        if matches!(value, "nan" | "inf" | "-inf" | "") { continue; }
+        if !first { out.push(','); }
+        first = false;
+        out.push_str(field);
+    }
+    if s.input_estimated && s.pwr[1].is_finite() && s.pwr[2].is_finite() {
+        out.push_str(",pwr_input_estimated=true");
+    }
+    out
 }
 
 /// A string literal of the Flux language.
@@ -526,6 +548,7 @@ pub fn run(settings: Settings, env: &mut impl TaskEnv) -> ! {
     );
     let client = Client::new(settings);
     let mut rec = Record::default();
+    rec.stats.input_estimated = crate::config::sdkconfig::BOARD == "NEXUSS1_2";
 
     let (mut ping_ok, mut bucket_ok) = (false, false);
     loop {
@@ -579,6 +602,7 @@ pub(crate) mod api {
     use super::*;
 
     pub fn influx_task_set_temperature(temp: f32, temp2: f32) {
+        if !temp.is_finite() || !temp2.is_finite() { return; }
         accum(|a| {
             a.temp[0] += temp as f64;
             a.temp[1] += temp2 as f64;
@@ -587,6 +611,7 @@ pub(crate) mod api {
     }
 
     pub fn influx_task_set_pwr(vin: f32, iin: f32, pin: f32, vout: f32, iout: f32, pout: f32) {
+        if ![vin, iin, pin, vout, iout, pout].iter().all(|v| v.is_finite()) { return; }
         accum(|a| {
             for (sum, v) in a.pwr.iter_mut().zip([vin, iin, pin, vout, iout, pout]) {
                 *sum += v as f64;
@@ -596,6 +621,7 @@ pub(crate) mod api {
     }
 
     pub fn influx_set_fan(pwm0: f32, rpm0: f32, pwm1: f32, rpm1: f32) {
+        if ![pwm0, rpm0, pwm1, rpm1].iter().all(|v| v.is_finite()) { return; }
         accum(|a| {
             for (sum, v) in a.fan.iter_mut().zip([pwm0, rpm0, pwm1, rpm1]) {
                 *sum += v as f64;
@@ -782,6 +808,44 @@ mod tests {
         assert!(r.update(&i, t0 + Duration::from_secs(30)));
         assert_eq!((r.stats.blocks_found, r.stats.total_blocks_found), (2, 4));
         assert_eq!(r.stats.pwr[0], 12.25);
+    }
+
+    #[test]
+    fn missing_interval_does_not_repeat_old_telemetry() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = Stats { input_estimated: true, ..Default::default() };
+        flush(&mut s);
+        api::influx_task_set_temperature(60.0, 70.0);
+        api::influx_task_set_pwr(12.0, 10.0, 120.0, 2.3, 45.0, 103.5);
+        assert!(flush(&mut s));
+        let first = line("nexus", &s);
+        assert!(first.contains("temperature=60.000000"));
+        assert!(first.contains("pwr_pin=120.000000"));
+        assert!(first.contains("pwr_input_estimated=true"));
+        api::influx_task_set_temperature(f32::NAN, 70.0);
+        api::influx_task_set_pwr(12.0, f32::INFINITY, 120.0, 2.3, 45.0, 103.5);
+        api::influx_set_fan(100.0, 2500.0, 100.0, 0.0);
+        assert!(flush(&mut s));
+        let next = line("nexus", &s);
+        assert!(!next.contains("temperature="));
+        assert!(!next.contains("temperature2="));
+        assert!(!next.contains("pwr_"));
+        assert!(next.contains("fan1_rpm=0.000000"));
+        assert!(!next.contains("=nan") && !next.contains("=inf"));
+        assert!(!flush(&mut s));
+    }
+
+    #[test]
+    fn invalid_sample_does_not_poison_valid_interval() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = Stats::default();
+        flush(&mut s);
+        api::influx_task_set_temperature(0.0, 55.0);
+        api::influx_task_set_temperature(f32::NAN, 90.0);
+        api::influx_task_set_temperature(20.0, 65.0);
+        assert!(flush(&mut s));
+        assert_eq!((s.temp, s.temp2), (10.0, 60.0));
+        assert!(line("nexus", &s).contains("temperature=10.000000"));
     }
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());

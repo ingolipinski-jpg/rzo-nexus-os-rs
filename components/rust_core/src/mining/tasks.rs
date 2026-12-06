@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use crate::log::log;
 use crate::mining::hashrate;
-use crate::mining::jobs::{self, BmJob, CAN_SLAVE_MAX, JOB_TABLES};
-use crate::mining::nonce_difficulty;
+use crate::mining::jobs::{self, BmJob, Job, CAN_SLAVE_MAX, JOB_TABLES};
+use crate::mining::{hash_difficulty, is_block_candidate, nonce_hash};
 use crate::util::cutil::fixed;
 
 // ---------------------------------------------------------------------------
@@ -29,6 +29,8 @@ use crate::util::cutil::fixed;
 /// Set by `trigger_job_creation()` (new work), cleared by the job task.
 static TRIGGER: Mutex<bool> = Mutex::new(false);
 static WAKE: Condvar = Condvar::new();
+const METRICS_PERIOD: Duration = Duration::from_secs(30);
+const IDLE_BACKOFF: Duration = Duration::from_millis(10);
 
 /// Wakes the job task (new work from a pool).
 pub fn trigger() {
@@ -66,9 +68,9 @@ pub trait JobEnv {
     /// no ASIC chain.
     fn next_pool(&mut self) -> Option<c_int>;
     fn select_asic_diff(&mut self, pool: c_int, pool_diff: u32) -> u32;
-    fn set_difficulty_mask(&mut self, difficulty: u32);
-    /// Sends the job to the chain; the job ID the chips will answer with.
-    fn send_work(&mut self, extranonce2: u32, job: &BmJob) -> u8;
+    fn set_difficulty_mask(&mut self, difficulty: u32) -> bool;
+    /// Registers the job before sending to the chain, returning its wire ID.
+    fn send_work(&mut self, extranonce2: u32, job: &Job) -> Option<u8>;
     fn slave_active(&mut self, slave: u8) -> bool;
     fn send_slave_job(&mut self, slave: u8, job_id: u8, job: &BmJob);
 }
@@ -86,6 +88,17 @@ pub struct JobTask {
     extranonce2: u32,
     slave_counters: [u32; CAN_SLAVE_MAX],
     last_send: Option<Instant>,
+    metrics: DispatchMetrics,
+}
+
+#[derive(Default)]
+struct DispatchMetrics {
+    attempts: u64,
+    no_work: u64,
+    obsolete: u64,
+    mask_fail: u64,
+    dispatch_fail: u64,
+    sent: u64,
 }
 
 impl Default for JobTask {
@@ -94,6 +107,7 @@ impl Default for JobTask {
             extranonce2: 0,
             slave_counters: [0; CAN_SLAVE_MAX],
             last_send: None,
+            metrics: DispatchMetrics::default(),
         }
     }
 }
@@ -102,7 +116,9 @@ impl JobTask {
     /// One job: built for the next pool, sent to the chain and to every
     /// active CAN slave, and stored for the results. False without work.
     pub fn send_next(&mut self, env: &mut impl JobEnv) -> bool {
+        self.metrics.attempts += 1;
         let Some(pool) = env.next_pool() else {
+            self.metrics.no_work += 1;
             return false;
         };
         let bits = jobs::extranonce2_bits(pool);
@@ -114,24 +130,48 @@ impl JobTask {
             self.extranonce2
         };
         let Some(job) = jobs::build(pool, e2, true, |d| env.select_asic_diff(pool, d)) else {
+            self.metrics.no_work += 1;
             return false;
         };
-        env.set_difficulty_mask(job.asic_diff);
-        self.last_send = Some(Instant::now());
-        let id = env.send_work(self.extranonce2, &job);
-        JOB_TABLES[0].store(job, id);
+        if !job.is_current() {
+            self.metrics.obsolete += 1;
+            return false;
+        }
+        if !env.set_difficulty_mask(job.asic_diff) {
+            self.metrics.mask_fail += 1;
+            jobs::retry_failed_dispatch(&job);
+            return false;
+        }
+        let counter = self.extranonce2;
         self.extranonce2 = self.extranonce2.wrapping_add(1);
+        let sent_at = Instant::now();
+        let Some(id) = env.send_work(counter, &job) else {
+            self.metrics.dispatch_fail += 1;
+            jobs::retry_failed_dispatch(&job);
+            return false;
+        };
+        self.last_send = Some(sent_at);
+        self.metrics.sent += 1;
 
+        let master_job = job;
         for slave in 0..CAN_SLAVE_MAX as u8 {
+            if !master_job.is_current() {
+                break;
+            }
             if !active[slave as usize] {
                 continue;
             }
             let counter = &mut self.slave_counters[slave as usize];
             let e2 = slave_extranonce2(slave, *counter, bits);
             *counter = counter.wrapping_add(1);
-            if let Some(job) = jobs::build(pool, e2, false, |d| env.select_asic_diff(pool, d)) {
-                env.send_slave_job(slave, id, &job);
-                JOB_TABLES[1 + slave as usize].store(job, id);
+            if let Some(job) =
+                jobs::build_for_epoch(&master_job, e2, |d| env.select_asic_diff(pool, d))
+            {
+                if job.same_epoch(&master_job)
+                    && JOB_TABLES[1 + slave as usize].store(job.clone(), id)
+                {
+                    env.send_slave_job(slave, id, &job);
+                }
             }
         }
         true
@@ -139,28 +179,55 @@ impl JobTask {
 
     /// The task loop: a job every job interval and on new work.
     pub fn run(&mut self, env: &mut impl JobEnv) -> ! {
-        let mut interval = env.job_interval_ms();
+        let mut interval = env.job_interval_ms().max(1);
         let mut deadline = Instant::now() + Duration::from_millis(interval as u64);
+        let mut reported = Instant::now();
         loop {
             env.suspend_if_shutdown();
             env.park_if_paused();
-            if !wait(deadline) {
-                deadline += Duration::from_millis(interval as u64);
-                // behind (the task was busy): one job now, then the period
-                let now = Instant::now();
-                if deadline < now {
-                    deadline = now + Duration::from_millis(interval as u64);
-                }
+            wait(deadline);
+            env.suspend_if_shutdown();
+            env.park_if_paused();
+            // Do not discard a pending new-work trigger when the UI changes
+            // the interval. A successful dispatch starts a fresh period.
+            let current = env.job_interval_ms().max(1);
+            let changed = current != interval;
+            interval = current;
+            let sent = self.send_next(env);
+            deadline = next_deadline(
+                deadline,
+                Instant::now(),
+                Duration::from_millis(interval as u64),
+                changed,
+                if sent { self.last_send } else { None },
+            );
+            let elapsed = reported.elapsed();
+            if elapsed >= METRICS_PERIOD {
+                let m = std::mem::take(&mut self.metrics);
+                log!(Info, c"rzo_dispatch", "window_ms={} attempts={} no_work={} obsolete={} mask_fail={} dispatch_fail={} sent={}",
+                    elapsed.as_millis(), m.attempts, m.no_work, m.obsolete, m.mask_fail, m.dispatch_fail, m.sent);
+                reported = Instant::now();
             }
-            // job interval changed via the UI
-            let current = env.job_interval_ms();
-            if current != interval {
-                interval = current;
-                deadline = Instant::now() + Duration::from_millis(interval as u64);
-                continue;
-            }
-            self.send_next(env);
         }
+    }
+}
+
+/// Early notifications without work do not postpone the periodic retry.
+/// A successful early dispatch resets the cadence, avoiding a second send
+/// just because the previous periodic deadline is about to expire.
+fn next_deadline(
+    previous: Instant,
+    now: Instant,
+    interval: Duration,
+    changed: bool,
+    sent_at: Option<Instant>,
+) -> Instant {
+    if let Some(sent) = sent_at {
+        (sent + interval).max(now)
+    } else if changed || previous <= now {
+        now + interval
+    } else {
+        previous
     }
 }
 
@@ -195,6 +262,8 @@ pub trait ResultEnv {
     fn best_session_diff(&mut self) -> String;
     /// Counts a share for the hashrate (per chip).
     fn push_share(&mut self, asic_nr: c_int);
+    /// True if sent to the transport (or processed by the GBT node path).
+    /// Not a pool acceptance acknowledgement.
     #[allow(clippy::too_many_arguments)]
     fn submit_share(
         &mut self,
@@ -205,30 +274,44 @@ pub trait ResultEnv {
         nonce: u32,
         version_rolled: u32,
         version: u32,
-    );
+    ) -> bool;
     /// Best difficulty and found block check.
-    fn check_difficulty(&mut self, pool: c_int, difficulty: f64, nbits: u32);
+    fn check_difficulty(&mut self, pool: c_int, difficulty: f64, nbits: u32, hash: &[u8; 32]);
 }
 
-/// The last 32 nonce/version pairs (`SimpleRing64<32>`), to spot duplicates.
+/// A short recent-result window scoped to the immutable dispatch generation.
+/// Wire IDs are reused, and nonce/version alone is not a block-header identity.
+#[derive(Clone, Copy)]
+struct SeenEntry {
+    generation: u64,
+    key: u64,
+    complete: bool,
+}
+
 #[derive(Default)]
 pub struct Seen {
-    buf: [u64; 32],
+    buf: [Option<SeenEntry>; 32],
     head: usize,
-    len: usize,
 }
 
 impl Seen {
-    /// False if `key` is among the last 32; otherwise remembers it.
-    pub fn insert(&mut self, key: u64) -> bool {
-        let start = (self.head + 32 - self.len) % 32;
-        if (0..self.len).any(|i| self.buf[(start + i) % 32] == key) {
-            return false;
+    /// (slot, previously observed, already processed or sent successfully).
+    fn observe(&mut self, generation: u64, key: u64) -> (usize, bool, bool) {
+        if let Some((i, e)) = self.buf.iter().enumerate().find_map(|(i, entry)| {
+            entry.as_ref().filter(|e| e.generation == generation && e.key == key).map(|e| (i, e))
+        }) {
+            return (i, true, e.complete);
         }
-        self.buf[self.head] = key;
-        self.head = (self.head + 1) % 32;
-        self.len = (self.len + 1).min(32);
-        true
+        let i = self.head;
+        self.buf[i] = Some(SeenEntry { generation, key, complete: false });
+        self.head = (i + 1) % self.buf.len();
+        (i, false, false)
+    }
+
+    fn complete(&mut self, i: usize, done: bool) {
+        if let Some(e) = &mut self.buf[i] {
+            e.complete = done;
+        }
     }
 }
 
@@ -250,6 +333,30 @@ const TAG: &CStr = c"asic_result";
 #[derive(Default)]
 pub struct ResultTask {
     seen: Seen,
+    metrics: ResultMetrics,
+}
+
+/// Local processing observations, not pool-side accepted shares.
+#[derive(Default)]
+struct ResultMetrics {
+    nonces: u64,
+    unknown_job: u64,
+    duplicates: u64,
+    duplicate_skipped: u64,
+    hashes: u64,
+    hash_fail: u64,
+    hash_us: u64,
+    below_pool_target: u64,
+    candidates: u64,
+    submit_ok: u64,
+    submit_fail: u64,
+    submit_max_us: u64,
+}
+
+/// Avoid a high-priority busy loop on a missing ASIC or immediate UART error.
+/// Normal blocking receives and successful result processing never sleep here.
+fn idle_delay(elapsed: Duration) -> Option<Duration> {
+    (elapsed < IDLE_BACKOFF).then_some(IDLE_BACKOFF.saturating_sub(elapsed))
 }
 
 impl ResultTask {
@@ -270,26 +377,83 @@ impl ResultTask {
             return;
         }
 
+        self.metrics.nonces += 1;
         let Some(j) = JOB_TABLES[0].clone_job(r.job_id) else {
+            self.metrics.unknown_job += 1;
             return;
         };
-        // the chips return the rolled bits only
-        let version = r.rolled_version | j.version;
-        let diff = nonce_difficulty(
+        let version = crate::mining::rolled_header_version(j.version, j.version_mask, r.rolled_version);
+        let key = ((r.nonce as u64) << 32) | version as u64;
+        let (slot, duplicate, complete) = self.seen.observe(j.generation(), key);
+        if duplicate {
+            self.metrics.duplicates += 1;
+            *DUPLICATES.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            if complete {
+                self.metrics.duplicate_skipped += 1;
+                // No second SHA256d, logging or pool submission for an
+                // already processed result. Failed sends can be retried if
+                // the ASIC reports this result again.
+                return;
+            }
+        }
+        let hash_started = Instant::now();
+        let Some(hash) = nonce_hash(
             version,
             &j.prev_block_hash,
             &j.merkle_root,
             j.ntime,
             j.target,
             r.nonce,
-        );
+        ) else {
+            self.metrics.hash_fail += 1;
+            log!(Error, TAG, "SHA256d failed; ASIC result could not be verified");
+            if !duplicate {
+                // A failed hash is not an observed valid result. If it is
+                // reported again, count it normally after verification.
+                self.seen.buf[slot] = None;
+            }
+            return;
+        };
+        self.metrics.hashes += 1;
+        self.metrics.hash_us += hash_started.elapsed().as_micros() as u64;
+        let diff = hash_difficulty(&hash);
+        let candidate = is_block_candidate(&hash, j.target);
+        if candidate && !duplicate {
+            self.metrics.candidates += 1;
+        }
         let pool_str = if j.pool_id != 0 { "Sec" } else { "Pri" };
         let (job_id, extranonce2) = (j.job_id(), j.extranonce2());
         let max = env.asic_max_difficulty() as f64;
 
+        // Submit a real network-target candidate even when the pool's
+        // advertised share difficulty is greater than its network target.
+        let complete = if candidate || diff >= j.pool_diff as f64 {
+            let submit_started = Instant::now();
+            let ok = env.submit_share(
+                j.pool_id,
+                job_id,
+                extranonce2,
+                j.ntime,
+                r.nonce,
+                version,
+                j.version,
+            );
+            self.metrics.submit_max_us = self.metrics.submit_max_us.max(submit_started.elapsed().as_micros() as u64);
+            if ok {
+                self.metrics.submit_ok += 1;
+            } else {
+                self.metrics.submit_fail += 1;
+            }
+            ok
+        } else {
+            self.metrics.below_pool_target += 1;
+            true
+        };
+        self.seen.complete(slot, complete);
+
         // only nonces >= the ASIC maximum (or the pool difficulty, which can
         // be lower in dual pool mode) are logged
-        if diff >= max || diff >= j.pool_diff as f64 {
+        if candidate || diff >= max || diff >= j.pool_diff as f64 {
             // solo mining: the network difficulty, capped to u32 in the
             // job; shown from the job's bits instead
             let pool_diff = if j.pool_diff == u32::MAX {
@@ -313,35 +477,36 @@ impl ResultTask {
             );
         }
 
-        let duplicate = !self.seen.insert(((r.nonce as u64) << 32) | version as u64);
-        if duplicate {
-            log!(Warn, TAG, "({pool_str}) duplicate share detected!");
-            *DUPLICATES.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        }
         if !duplicate && diff >= max {
             env.push_share(r.asic_nr);
         }
-        // duplicates go to the pool too (and are counted as rejected there)
-        if diff >= j.pool_diff as f64 {
-            env.submit_share(
-                j.pool_id,
-                job_id,
-                extranonce2,
-                j.ntime,
-                r.nonce,
-                version,
-                j.version,
-            );
+        if !duplicate {
+            env.check_difficulty(j.pool_id, diff, j.target, &hash);
         }
-        env.check_difficulty(j.pool_id, diff, j.target);
     }
 
     pub fn run(&mut self, env: &mut impl ResultEnv) -> ! {
+        let mut reported = Instant::now();
         loop {
             env.suspend_if_shutdown();
             env.park_if_paused();
+            let rx_started = Instant::now();
             if let Some(r) = env.process_work() {
                 self.handle(env, r);
+            } else if let Some(delay) = idle_delay(rx_started.elapsed()) {
+                // A full UART timeout already yielded. A missing chain or
+                // immediate error must also yield to network and idle tasks.
+                std::thread::sleep(delay);
+            }
+            let elapsed = reported.elapsed();
+            if elapsed >= METRICS_PERIOD {
+                let m = std::mem::take(&mut self.metrics);
+                let mean_hash_us = m.hash_us.checked_div(m.hashes).unwrap_or(0);
+                log!(Info, c"rzo_results", "window_ms={} nonces={} unknown_job={} duplicates={} skipped={} hashes={} hash_fail={} mean_hash_us={} below_pool_target={} candidates={} submit_ok={} submit_fail={} submit_max_us={}",
+                    elapsed.as_millis(), m.nonces, m.unknown_job, m.duplicates, m.duplicate_skipped,
+                    m.hashes, m.hash_fail, mean_hash_us, m.below_pool_target, m.candidates,
+                    m.submit_ok, m.submit_fail, m.submit_max_us);
+                reported = Instant::now();
             }
         }
     }
@@ -375,6 +540,9 @@ mod tests {
         pushed: Vec<c_int>,
         submitted: Vec<(c_int, String, u32, u32)>,
         checked: Vec<(c_int, u32)>,
+        fail_submit: bool,
+        fail_mask: bool,
+        fail_dispatch: bool,
     }
 
     impl JobEnv for Fake {
@@ -388,16 +556,22 @@ mod tests {
         fn select_asic_diff(&mut self, _pool: c_int, pool_diff: u32) -> u32 {
             pool_diff / 2
         }
-        fn set_difficulty_mask(&mut self, _difficulty: u32) {}
-        fn send_work(&mut self, extranonce2: u32, job: &BmJob) -> u8 {
-            self.sent.push((extranonce2, job.asic_diff));
+        fn set_difficulty_mask(&mut self, _difficulty: u32) -> bool { !self.fail_mask }
+        fn send_work(&mut self, extranonce2: u32, job: &Job) -> Option<u8> {
+            if self.fail_dispatch { return None; }
             self.next_id = self.next_id.wrapping_add(8);
-            self.next_id
+            if !JOB_TABLES[0].store(job.clone(), self.next_id) {
+                return None;
+            }
+            assert_eq!(JOB_TABLES[0].clone_job(self.next_id).unwrap().generation(), job.generation());
+            self.sent.push((extranonce2, job.asic_diff));
+            Some(self.next_id)
         }
         fn slave_active(&mut self, slave: u8) -> bool {
             self.slaves.contains(&slave)
         }
         fn send_slave_job(&mut self, slave: u8, job_id: u8, _job: &BmJob) {
+            assert!(JOB_TABLES[1 + slave as usize].clone_job(job_id).is_some());
             self.slave_jobs.push((slave, job_id));
         }
     }
@@ -429,11 +603,12 @@ mod tests {
             nonce: u32,
             version_rolled: u32,
             _version: u32,
-        ) {
+        ) -> bool {
             let id = job_id.to_string_lossy().into_owned();
             self.submitted.push((pool, id, nonce, version_rolled));
+            !self.fail_submit
         }
-        fn check_difficulty(&mut self, pool: c_int, _difficulty: f64, nbits: u32) {
+        fn check_difficulty(&mut self, pool: c_int, _difficulty: f64, nbits: u32, _hash: &[u8; 32]) {
             self.checked.push((pool, nbits));
         }
     }
@@ -487,6 +662,70 @@ mod tests {
         // no pool manager yet: nothing
         env.pool = None;
         assert!(!task.send_next(&mut env));
+    }
+
+    #[test]
+    fn failed_mask_or_job_does_not_consume_standard_work_or_send_can_job() {
+        let _g = fresh();
+        standard(0, 42, 1024);
+        let mut env = Fake { pool: Some(0), slaves: vec![2], fail_mask: true, ..Default::default() };
+        let mut task = JobTask::default();
+        assert!(!task.send_next(&mut env));
+        assert!(env.sent.is_empty());
+        assert!(env.slave_jobs.is_empty());
+        assert!(task.last_send.is_none());
+        env.fail_mask = false;
+        env.fail_dispatch = true;
+        assert!(!task.send_next(&mut env));
+        assert!(task.last_send.is_none());
+        env.fail_dispatch = false;
+        assert!(task.send_next(&mut env));
+        assert_eq!(env.sent.len(), 1);
+        assert!(task.last_send.is_some());
+        assert!(!task.send_next(&mut env));
+    }
+
+    #[test]
+    fn dispatch_metrics_distinguish_missing_work_and_failed_sends() {
+        let _g = fresh();
+        let mut task = JobTask::default();
+        let mut env = Fake { pool: Some(0), ..Default::default() };
+        assert!(!task.send_next(&mut env));
+        standard(0, 42, 1024);
+        env.fail_mask = true;
+        assert!(!task.send_next(&mut env));
+        env.fail_mask = false;
+        env.fail_dispatch = true;
+        assert!(!task.send_next(&mut env));
+        env.fail_dispatch = false;
+        assert!(task.send_next(&mut env));
+        let m = task.metrics;
+        assert_eq!((m.attempts, m.no_work, m.obsolete, m.mask_fail, m.dispatch_fail, m.sent), (4, 1, 0, 1, 1, 1));
+    }
+
+    #[test]
+    fn short_idle_waits_yield_but_blocking_reads_do_not_wait_again() {
+        assert_eq!(idle_delay(Duration::ZERO), Some(IDLE_BACKOFF));
+        assert_eq!(idle_delay(Duration::from_millis(4)), Some(Duration::from_millis(6)));
+        assert_eq!(idle_delay(IDLE_BACKOFF), None);
+        assert_eq!(idle_delay(Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn result_metrics_distinguish_unknown_duplicate_and_submit_failure() {
+        let _g = fresh();
+        standard(0, 42, 0);
+        let mut env = Fake { pool: Some(0), fail_submit: true, ..Default::default() };
+        assert!(JobTask::default().send_next(&mut env));
+        let mut rt = ResultTask::default();
+        rt.handle(&mut env, TaskResult { job_id: 99, ..Default::default() });
+        let r = TaskResult { job_id: 8, nonce: 42, ..Default::default() };
+        rt.handle(&mut env, r);
+        env.fail_submit = false;
+        rt.handle(&mut env, r);
+        rt.handle(&mut env, r);
+        let m = rt.metrics;
+        assert_eq!((m.nonces, m.unknown_job, m.duplicates, m.duplicate_skipped, m.hashes, m.hash_fail, m.submit_ok, m.submit_fail), (4, 1, 2, 1, 2, 0, 1, 1));
     }
 
     #[test]
@@ -557,10 +796,9 @@ mod tests {
         let before = duplicates();
         rt.handle(&mut env, r);
         rt.handle(&mut env, r);
-        // both are submitted (the pool rejects the duplicate), but the
-        // duplicate is not counted for the hashrate
-        assert_eq!(env.submitted.len(), 2);
-        assert_eq!(env.checked, [(0, 0x1703_a30c); 2]);
+        // Only the first successful send is made; statistics count once.
+        assert_eq!(env.submitted.len(), 1);
+        assert_eq!(env.checked, [(0, 0x1703_a30c)]);
         assert_eq!(env.pushed, [0]);
         assert_eq!(duplicates(), before + 1);
         for (pool, job_id, nonce, version) in &env.submitted {
@@ -578,7 +816,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(env.checked.len(), 2);
+        assert_eq!(env.checked.len(), 1);
     }
 
     #[test]
@@ -604,14 +842,119 @@ mod tests {
     #[test]
     fn seen_ring_forgets_after_32() {
         let mut s = Seen::default();
-        assert!(s.insert(1));
-        assert!(!s.insert(1));
+        let (i, seen, done) = s.observe(1, 1);
+        assert!(!seen && !done);
+        s.complete(i, true);
+        assert_eq!(s.observe(1, 1), (i, true, true));
         for k in 2..=33 {
-            assert!(s.insert(k));
+            assert!(!s.observe(1, k).1);
         }
-        // 1 dropped out
-        assert!(s.insert(1));
-        assert!(!s.insert(33));
+        assert!(!s.observe(1, 1).1);
+        assert!(s.observe(1, 33).1);
+    }
+
+    #[test]
+    fn repeated_nonce_on_new_job_with_reused_wire_id_is_not_duplicate() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), ..Default::default() };
+        standard(0, 42, 0);
+        assert!(JobTask::default().send_next(&mut env));
+        let mut rt = ResultTask::default();
+        let r = TaskResult { job_id: 8, nonce: 42, ..Default::default() };
+        rt.handle(&mut env, r);
+        let next = StandardJob {
+            job_id: 43,
+            version: 0x2000_0000,
+            merkle_root: [7; 32],
+            prev_hash: [4; 32],
+            ntime: 0x66f0_0000,
+            nbits: 0x1703_a30c,
+        };
+        let old = JOB_TABLES[0].clone_job(8).unwrap();
+        jobs::sv2_standard(0, &next, false, 0x1fffe000, 0);
+        env.next_id = 0;
+        assert!(JobTask::default().send_next(&mut env));
+        let new = JOB_TABLES[0].clone_job(8).unwrap();
+        assert_ne!(old.generation(), new.generation());
+        assert_ne!(old.merkle_root, new.merkle_root);
+        rt.handle(&mut env, r);
+        assert_eq!(env.submitted.len(), 2);
+        assert_eq!(env.submitted[0].1, "42");
+        assert_eq!(env.submitted[1].1, "43");
+        assert_eq!(env.pushed.len(), 2);
+    }
+
+    #[test]
+    fn failed_submit_can_retry_without_double_counting() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), fail_submit: true, ..Default::default() };
+        standard(0, 42, 0);
+        assert!(JobTask::default().send_next(&mut env));
+        let mut rt = ResultTask::default();
+        let r = TaskResult { job_id: 8, nonce: 42, ..Default::default() };
+        rt.handle(&mut env, r);
+        env.fail_submit = false;
+        rt.handle(&mut env, r);
+        rt.handle(&mut env, r);
+        assert_eq!(env.submitted.len(), 2);
+        assert_eq!(env.checked.len(), 1);
+        assert_eq!(env.pushed.len(), 1);
+    }
+
+    #[test]
+    fn same_nonce_with_different_version_is_distinct() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), ..Default::default() };
+        standard(0, 42, 0);
+        assert!(JobTask::default().send_next(&mut env));
+        let mut rt = ResultTask::default();
+        let mut r = TaskResult { job_id: 8, nonce: 42, ..Default::default() };
+        rt.handle(&mut env, r);
+        r.rolled_version = 0x2000;
+        rt.handle(&mut env, r);
+        assert_eq!(env.submitted.len(), 2);
+        assert_eq!(env.pushed.len(), 2);
+    }
+
+    #[test]
+    fn result_uses_replacement_version_bits() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), ..Default::default() };
+        let job = StandardJob {
+            job_id: 45, version: 0x2000_6001, merkle_root: [3; 32],
+            prev_hash: [4; 32], ntime: 1, nbits: 0x1703_a30c,
+        };
+        jobs::sv2_standard(0, &job, false, 0x6000, 0);
+        assert!(JobTask::default().send_next(&mut env));
+        ResultTask::default().handle(&mut env, TaskResult {
+            job_id: 8, nonce: 42, rolled_version: 0x2000, ..Default::default()
+        });
+        assert_eq!(env.submitted, [(0, "45".to_owned(), 42, 0x2000_2001)]);
+    }
+
+    #[test]
+    fn block_candidate_bypasses_high_pool_difficulty() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), ..Default::default() };
+        let root = [
+            0x3b, 0xa3, 0xed, 0xfd, 0x7a, 0x7b, 0x12, 0xb2,
+            0x7a, 0xc7, 0x2c, 0x3e, 0x67, 0x76, 0x8f, 0x61,
+            0x7f, 0xc8, 0x1b, 0xc3, 0x88, 0x8a, 0x51, 0x32,
+            0x3a, 0x9f, 0xb8, 0xaa, 0x4b, 0x1e, 0x5e, 0x4a,
+        ];
+        let job = StandardJob {
+            job_id: 44, version: 1, merkle_root: root, prev_hash: [0; 32],
+            ntime: 0x495fab29, nbits: 0x1d00ffff,
+        };
+        jobs::sv2_standard(0, &job, false, 0, u32::MAX);
+        assert!(JobTask::default().send_next(&mut env));
+        let mut rt = ResultTask::default();
+        let r = TaskResult { job_id: 8, nonce: 0x7c2bac1d, ..Default::default() };
+        rt.handle(&mut env, r);
+        rt.handle(&mut env, r);
+        rt.handle(&mut env, TaskResult { nonce: r.nonce + 1, ..r });
+        assert_eq!(env.submitted, [(0, "44".to_owned(), r.nonce, 1)]);
+        assert_eq!(env.checked.len(), 2);
     }
 
     #[test]
@@ -620,5 +963,37 @@ mod tests {
         trigger();
         assert!(wait(Instant::now() + Duration::from_secs(5)));
         assert!(!wait(Instant::now() + Duration::from_millis(5)));
+    }
+}
+
+#[cfg(test)]
+mod rzo_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn early_success_resets_the_period() {
+        let t = Instant::now();
+        let period = Duration::from_millis(500);
+        let previous = t + period;
+        let sent = t + Duration::from_millis(490);
+        assert_eq!(next_deadline(previous, sent, period, false, Some(sent)), sent + period);
+    }
+
+    #[test]
+    fn failed_early_trigger_keeps_periodic_retry() {
+        let t = Instant::now();
+        let period = Duration::from_millis(500);
+        let previous = t + period;
+        assert_eq!(next_deadline(previous, t, period, false, None), previous);
+        assert_eq!(next_deadline(previous, previous, period, false, None), previous + period);
+        assert_eq!(next_deadline(previous, t, period * 2, true, None), t + period * 2);
+    }
+
+    #[test]
+    fn slow_dispatch_does_not_accumulate_old_deadlines() {
+        let t = Instant::now();
+        let period = Duration::from_millis(500);
+        let now = t + period * 3;
+        assert_eq!(next_deadline(t + period, now, period, false, Some(t)), now);
     }
 }

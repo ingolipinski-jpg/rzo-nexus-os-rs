@@ -85,6 +85,14 @@ pub enum Setting {
     /// num: flip screen | auto screen off << 1
     CanDisplay = 63,
     HeartbeatHours = 65,
+    ArgbEnabled = 66,
+    ArgbEffect = 67,
+    ArgbRed = 68,
+    ArgbGreen = 69,
+    ArgbBlue = 70,
+    ArgbBrightness = 71,
+    ArgbCycle = 72,
+    ArgbLedCount = 73,
 }
 
 /// A value for a setter: numbers and bools as `num`, strings as `text`

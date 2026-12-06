@@ -128,6 +128,7 @@ fn board_id() -> Option<crate::board::profile::BoardId> {
         "NERDOCTAXEGAMMA" => NerdOctaxeGamma,
         "Q1370" => Q1370,
         "Q1373" => Q1373,
+        "NEXUSS1_2" => NexusS1_2,
         _ => return None,
     })
 }
@@ -244,7 +245,11 @@ impl Hooks for Firmware {
                 p.miso,
                 p.cs,
                 crate::drivers::w5500::GPIO_NC,
-                crate::drivers::w5500::GPIO_NC,
+                if crate::config::sdkconfig::BOARD == "NEXUSS1_2" {
+                    crate::board::nexus_reference::STOCK.ethernet_pins[4] as core::ffi::c_int
+                } else {
+                    crate::drivers::w5500::GPIO_NC
+                },
             );
         }
         crate::net::network::api::network_early_eth_init();
@@ -289,7 +294,9 @@ impl Hooks for Firmware {
     fn self_test(&mut self) {
         use crate::board::api::{board_init_asics, board_is_axe, board_power_value};
         // the NerdAxe family's core voltage is lower
-        let (vmin, vmax) = if board_is_axe() {
+        let (vmin, vmax) = if board_info().device_model.to_bytes() == b"NexusS1_2" {
+            (1.8, 2.6)
+        } else if board_is_axe() {
             (1.0, 1.35)
         } else {
             (1.1, 1.4)
@@ -301,13 +308,17 @@ impl Hooks for Firmware {
              [Warning] Only checks soldering\nHashrate not checked"
         ));
 
-        board_init_asics();
+        let started = board_init_asics();
         let power = board_power_value(2);
         let vout = board_power_value(3);
         let i = board_info();
         let power_ok = power > i.min_pin && power < i.max_pin;
         let vr_ok = vout > vmin && vout < vmax;
-        let all = i.chips_detected == i.asic_count;
+        let nexus = i.device_model.to_bytes() == b"NexusS1_2";
+        let all = i.chips_detected == i.asic_count && (!nexus || started);
+        // The inherited self-test display hold precedes the power task.
+        // Never leave the Nexus ASIC rail powered for that unmonitored hour.
+        if nexus { crate::board::api::board_shutdown(); }
         let ok = |b: bool| if b { "OK" } else { "Warning" };
         crate::display::log(&format!(
             "\nTest result [{model}]:\r\n- Asics detected [{}/{}]\n\
@@ -356,6 +367,7 @@ impl Hooks for Firmware {
             8192,
             10,
         );
+        crate::display::argb::start();
         crate::system::set_startup_done();
     }
 
@@ -371,6 +383,13 @@ impl Hooks for Firmware {
         if !crate::board::api::board_init_asics() {
             let model = info_text(board_info().device_model);
             log!(Error, TAG, "error initializing board {model}");
+            // A real failed Nexus start must enter the existing fault recovery
+            // path, not report Running and silently ignore a Resume request.
+            if crate::config::sdkconfig::BOARD == "NEXUSS1_2" {
+                crate::power::mgmt::record_failed_nexus_start();
+            }
+        } else if crate::config::sdkconfig::BOARD == "NEXUSS1_2" {
+            log!(Info, TAG, "Nexus ASIC initialization completed");
         }
         crate::power::mgmt::unlock();
     }

@@ -17,13 +17,13 @@ wifissid,data,string,myssid
 wifipass,data,string,mypass
 
 # Stratum server URL – mining pool or stratum proxy
-stratumurl,data,string,public-pool.io
+stratumurl,data,string,YOUR_POOL_HOST
 
 # Stratum port – usually defined by your pool (default varies)
 stratumport,data,u16,3333
 
 # Stratum username – usually your wallet address + optional worker ID
-stratumuser,data,string,bc1q7n70rumyv6lvu8avpml0c3uggvssfu52egum3q.nerdqaxe
+stratumuser,data,string,YOUR_BITCOIN_ADDRESS
 
 # Stratum password – often just "x"
 stratumpass,data,string,x
@@ -34,13 +34,13 @@ stratumdiff,data,u64,1000
 # ─── Optional fallback configuration (enabled only if defined) ────────────────
 
 # Fallback Stratum server URL – used if primary connection fails
-#fbstratumurl,data,string,backup-pool.io
+#fbstratumurl,data,string,YOUR_FALLBACK_POOL_HOST
 
 # Fallback Stratum port – typically same as primary
 #fbstratumport,data,u16,21496
 
 # Fallback Stratum user – can match primary or use a backup worker ID
-#fbstratumuser,data,string,bc1q7n70rumyv6lvu8avpml0c3uggvssfu52egum3q.backupaxe
+#fbstratumuser,data,string,YOUR_BITCOIN_ADDRESS
 
 # Fallback Stratum password – usually same as primary
 #fbstratumpass,data,string,x

@@ -32,11 +32,26 @@ const TAG: &CStr = c"TDisplayS3";
 const PIN_BUTTON_1: i32 = 14;
 const PIN_BUTTON_2: i32 = 0;
 
+// Nexus uses the same i80 routes as the upstream T-Display-S3. Keep the
+// shared driver unchanged electrically; select the captured Nexus routes
+// explicitly so future upstream panel changes cannot silently change them.
+#[cfg(board = "NEXUSS1_2")]
+const PIN_DATA: [i32; 8] = crate::board::nexus_reference::LCD_DATA_PINS;
+#[cfg(not(board = "NEXUSS1_2"))]
 const PIN_DATA: [i32; 8] = [39, 40, 41, 42, 45, 46, 47, 48];
 const PIN_RD: i32 = 9;
 const PIN_PWR: i32 = 15;
+#[cfg(board = "NEXUSS1_2")]
+const PIN_PCLK: i32 = crate::board::nexus_reference::LCD_WR_PIN;
+#[cfg(not(board = "NEXUSS1_2"))]
 const PIN_PCLK: i32 = 8;
+#[cfg(board = "NEXUSS1_2")]
+const PIN_CS: i32 = crate::board::nexus_reference::LCD_CS_PIN;
+#[cfg(not(board = "NEXUSS1_2"))]
 const PIN_CS: i32 = 6;
+#[cfg(board = "NEXUSS1_2")]
+const PIN_DC: i32 = crate::board::nexus_reference::LCD_DC_PIN;
+#[cfg(not(board = "NEXUSS1_2"))]
 const PIN_DC: i32 = 7;
 const PIN_RST: i32 = 5;
 const PIN_BK_LIGHT: i32 = 38;

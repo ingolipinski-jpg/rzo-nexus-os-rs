@@ -56,8 +56,37 @@ use crate::util::ajson::{Json, Num};
 
 const TAG: &CStr = c"stratum-manager";
 const RECONNECT_PERIOD_US: u64 = 30_000_000;
-/// The watchdog is fed if a share response came within this time.
-const WATCHDOG_RESPONSE_US: u64 = 3600 * 1_000_000;
+/// The pool health policy is separate from task liveness. A long period
+/// without a share (or GBT RPC) response requests a normal reconnect.
+const RESPONSE_RECONNECT_US: u64 = 3600 * 1_000_000;
+
+#[derive(Default)]
+struct ResponseHealth {
+    since_us: Option<u64>,
+    last_retry_us: Option<u64>,
+}
+
+impl ResponseHealth {
+    /// A pause or startup transition is not evidence of a failed pool.
+    /// Start a fresh observation window on entry to Running, and do not
+    /// repeatedly reconnect on each manager tick after an expired window.
+    fn reconnect_due(&mut self, running: bool, now: u64, last_response: u64) -> bool {
+        if !running {
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.since_us.get_or_insert(now);
+        let mut reference = since.max(self.last_retry_us.unwrap_or(since));
+        if last_response <= now {
+            reference = reference.max(last_response);
+        }
+        if now.saturating_sub(reference) < RESPONSE_RECONNECT_US {
+            return false;
+        }
+        self.last_retry_us = Some(now);
+        true
+    }
+}
 /// `Board::Error::COINBASE_VERIFY_FAULT`
 const COINBASE_VERIFY_FAULT: c_int = 6;
 /// The version bits the ASICs may roll on Stratum v2.
@@ -499,29 +528,32 @@ impl Task {
         nonce: u32,
         version_rolled: u32,
         version_base: u32,
-    ) {
+    ) -> bool {
         let proto = self.proto();
         match &*proto {
             Proto::V1 { session, .. } => {
-                // mining.submit takes the rolled bits (delta), not the version
-                let delta = version_rolled ^ version_base;
+                let mask = crate::mining::jobs::v1_version_mask(self.pool as c_int);
+                let Some(bits) = crate::mining::v1_submit_bits(version_base, version_rolled, mask) else {
+                    log!(Warn, self.tag, "Share version no longer representable under pool mask");
+                    return false;
+                };
                 let user = lock(&self.config).user.clone();
                 v1::send_tracked(&mut TIo(self.transport(&proto)), session, |s| {
-                    s.submit(
+                    s.submit_with_bits(
                         user.to_bytes(),
                         job_id.to_bytes(),
                         extranonce2.to_bytes(),
                         ntime,
                         nonce,
-                        delta,
+                        bits,
                     )
-                });
+                })
             }
             Proto::Gbt { session, node, .. } => {
                 let (ip, port) = lock(node).clone();
                 let password = lock(&self.config).password.clone();
                 let Some(mut rpc) = gbt_client::HttpRpc::new(&ip, port, password.to_bytes()) else {
-                    return;
+                    return false;
                 };
                 use gbt_client::Submitted;
                 match gbt_client::submit(
@@ -533,20 +565,28 @@ impl Task {
                     nonce,
                     version_rolled,
                 ) {
-                    Ok(Submitted::NoBlock) => {}
+                    Ok(Submitted::NoBlock) => true,
                     Ok(Submitted::Accepted(hash)) => {
-                        log!(Warn, self.tag, "GBT: block {hash} accepted by the node")
+                        log!(Warn, self.tag, "GBT: block {hash} accepted by the node");
+                        true
                     }
                     Ok(Submitted::Rejected(reason)) => {
-                        log!(Error, self.tag, "GBT: block rejected by the node: {reason}")
+                        log!(Error, self.tag, "GBT: block rejected by the node: {reason}");
+                        true
                     }
-                    Ok(Submitted::Unknown) => log!(
-                        Warn,
-                        self.tag,
-                        "GBT: share for job {} not known any more",
-                        job_id.to_string_lossy()
-                    ),
-                    Err(e) => log!(Error, self.tag, "GBT: submitblock failed: {e:?}"),
+                    Ok(Submitted::Unknown) => {
+                        log!(
+                            Warn,
+                            self.tag,
+                            "GBT: share for job {} not known any more",
+                            job_id.to_string_lossy()
+                        );
+                        false
+                    }
+                    Err(e) => {
+                        log!(Error, self.tag, "GBT: submitblock failed: {e:?}");
+                        false
+                    }
                 }
             }
             Proto::V2 {
@@ -556,7 +596,7 @@ impl Task {
             } => {
                 if !noise.is_secured() {
                     log!(Error, self.tag, "Cannot submit share: no connection");
-                    return;
+                    return false;
                 }
                 // the session picks extended or standard and counts the
                 // sequence number
@@ -569,13 +609,16 @@ impl Task {
                 );
                 let Some(frame) = frame.filter(|f| f.len() <= SV2_SUBMIT_BUF) else {
                     log!(Error, self.tag, "Failed to build SubmitShares frame");
-                    return;
+                    return false;
                 };
                 *lock(last_submit_us) = now_us();
                 // through the transport: its lock protects the Noise keys
                 // against a concurrent close()
                 if noise.send(&frame) != frame.len() as c_int {
                     log!(Error, self.tag, "Failed to send share");
+                    false
+                } else {
+                    true
                 }
             }
         }
@@ -900,7 +943,9 @@ impl gbt_client::Hooks for GbtLoop<'_> {
             SV2_VERSION_MASK,
             difficulty,
         );
-        c.t.valid_notify.store(true, Release);
+        if !c.t.valid_notify.swap(true, AcqRel) {
+            crate::mining::tasks::trigger();
+        }
     }
 }
 
@@ -998,7 +1043,9 @@ impl V2Hooks for V2Loop<'_> {
     }
 
     fn valid_notify(&mut self, _: c_int) {
-        self.c.t.valid_notify.store(true, Release);
+        if !self.c.t.valid_notify.swap(true, AcqRel) {
+            crate::mining::tasks::trigger();
+        }
     }
 
     /// Coinbase verification, then the job source.
@@ -1097,7 +1144,9 @@ impl V1Hooks for DispatchCtx<'_> {
 
     fn valid_notify(&mut self, pool: c_int) {
         if let Some(t) = self.m.task(pool as usize) {
-            t.valid_notify.store(true, Release);
+            if !t.valid_notify.swap(true, AcqRel) {
+                crate::mining::tasks::trigger();
+            }
         }
     }
 
@@ -1411,14 +1460,14 @@ impl Manager {
         nonce: u32,
         version_rolled: u32,
         version_base: u32,
-    ) {
+    ) -> bool {
         let Some(t) = self.task(pool) else {
             log!(Error, TAG, "stratum task is null");
-            return;
+            return false;
         };
         if !t.connected.load(Acquire) {
             log!(Error, TAG, "selected pool not connected");
-            return;
+            return false;
         }
         t.submit(
             job_id,
@@ -1427,7 +1476,7 @@ impl Manager {
             nonce,
             version_rolled,
             version_base,
-        );
+        )
     }
 
     /// The pool for the next job (dual pool dithering; failover: the
@@ -1622,8 +1671,8 @@ impl Manager {
         crate::services::discord::api::discord_send_best_diff(diff, ev.network_difficulty);
     }
 
-    pub fn check_found_block(&self, pool: c_int, diff: f64, nbits: u32) {
-        let ev = self.stats.found_block(diff, nbits);
+    pub fn check_found_block(&self, pool: c_int, diff: f64, nbits: u32, hash: &[u8; 32]) {
+        let ev = self.stats.found_block(hash, nbits);
         if !ev.found_block {
             return;
         }
@@ -1631,7 +1680,7 @@ impl Manager {
         log!(
             Info,
             TAG,
-            "FOUND BLOCK!!! {} > {}",
+            "BLOCK CANDIDATE (local PoW)!!! {} / {}",
             crate::util::cutil::fixed(diff, 6),
             crate::util::cutil::fixed(ev.network_difficulty, 6)
         );
@@ -1793,6 +1842,7 @@ impl Manager {
         self.initialized.store(true, Release);
 
         let mut seconds = 0u32;
+        let mut response_health = ResponseHealth::default();
         loop {
             if crate::power::mgmt::is_shutdown() {
                 // SAFETY: a null handle unsubscribes the calling task
@@ -1811,16 +1861,24 @@ impl Manager {
                     self.on_event(i, PolicyEvent::ReconnectTimer);
                 }
             }
+            let running = crate::mining::pause::state() == crate::mining::pause::State::Running;
+            if !running {
+                // Observe a pause even if it ends between two health checks.
+                response_health = ResponseHealth::default();
+            }
             seconds += 1;
             if seconds % 30 == 0 {
-                // fed only while the pool answers submits (within an hour),
-                // or while mining is paused on purpose (no shares to submit;
-                // a fault keeps it running, so a stuck miner still resets)
-                let last = self.summary().last_response_us;
-                let paused = crate::mining::pause::state() != crate::mining::pause::State::Running;
-                if paused || last != 0 && now_us().saturating_sub(last) < WATCHDOG_RESPONSE_US {
-                    // SAFETY: no arguments; feeds the calling task's subscription
-                    unsafe { sys::esp_task_wdt_reset() };
+                let last = if running { self.stats.summary().last_response_us } else { 0 };
+                if response_health.reconnect_due(running, now_us(), last) {
+                    log!(Warn, T, "No share/RPC response for one hour while running; requesting pool reconnect");
+                    self.reconnect_all();
+                }
+                // Feed only after the manager itself completed its work.
+                // A genuinely blocked task still trips the ESP task watchdog;
+                // an idle miner or a silent pool does not masquerade as one.
+                // SAFETY: no arguments; feeds the calling task's subscription.
+                if unsafe { sys::esp_task_wdt_reset() } != 0 {
+                    log!(Error, T, "Failed to reset task watchdog");
                 }
             }
         }
@@ -1924,9 +1982,9 @@ pub(crate) mod api {
         }
     }
 
-    pub fn pool_mgr_check_found_block(pool: c_int, diff: f64, nbits: u32) {
+    pub fn pool_mgr_check_found_block(pool: c_int, diff: f64, nbits: u32, hash: &[u8; 32]) {
         if let Some(m) = m() {
-            m.check_found_block(pool, diff, nbits);
+            m.check_found_block(pool, diff, nbits, hash);
         }
     }
 
@@ -1989,6 +2047,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn no_response_requests_reconnect_only_after_full_running_window() {
+        let mut health = ResponseHealth::default();
+        let t = 10;
+        let hour = RESPONSE_RECONNECT_US;
+        assert!(!health.reconnect_due(true, t, 0));
+        assert!(!health.reconnect_due(true, t + hour - 1, 0));
+        assert!(health.reconnect_due(true, t + hour, 0));
+        assert!(!health.reconnect_due(true, t + hour + 1, 0));
+        assert!(health.reconnect_due(true, t + 2 * hour, 0));
+    }
+
+    #[test]
+    fn response_health_respects_share_or_gbt_response_and_ignores_future_values() {
+        let mut health = ResponseHealth::default();
+        let hour = RESPONSE_RECONNECT_US;
+        assert!(!health.reconnect_due(true, 1, 0));
+        assert!(!health.reconnect_due(true, hour + 1, hour / 2));
+        assert!(health.reconnect_due(true, hour + hour / 2, hour / 2));
+        assert!(!health.reconnect_due(true, 2 * hour, 3 * hour));
+        assert!(health.reconnect_due(true, 2 * hour + hour / 2, 4 * hour));
+    }
+
+    #[test]
+    fn pause_resets_pool_response_observation_window() {
+        let mut health = ResponseHealth::default();
+        let hour = RESPONSE_RECONNECT_US;
+        assert!(!health.reconnect_due(true, 1, 0));
+        assert!(!health.reconnect_due(false, 2 * hour, 0));
+        assert!(!health.reconnect_due(false, 3 * hour, 0));
+        assert!(!health.reconnect_due(true, 4 * hour, 1));
+        assert!(health.reconnect_due(true, 5 * hour, 1));
+    }
 
     fn manager(dual: bool) -> &'static Manager {
         let m: &'static Manager = Box::leak(Box::new(Manager::new(dual)));
@@ -2227,7 +2319,7 @@ mod tests {
     #[test]
     fn submit_needs_a_connection_and_errors_add_up() {
         let m = manager(true);
-        m.submit_share(0, c"1", c"00", 0, 0, 0, 0);
+        assert!(!m.submit_share(0, c"1", c"00", 0, 0, 0, 0));
         m.task(0).unwrap().pool_errors.store(2, Relaxed);
         m.task(1).unwrap().pool_errors.store(3, Relaxed);
         assert_eq!(m.pool_errors(), 5);

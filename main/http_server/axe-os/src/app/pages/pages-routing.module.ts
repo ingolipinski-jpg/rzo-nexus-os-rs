@@ -10,6 +10,7 @@ import { SystemComponent } from './system/system.component';
 import { SwarmComponent } from './swarm/swarm.component';
 import { AlertComponent } from './alert/alert.component';
 import { SecurityComponent } from './security/security.component';
+import { RzoComponent } from './rzo/rzo.component';
 import { CanSwarmComponent } from './can-swarm/can-swarm.component';
 
 const routes: Routes = [{
@@ -52,6 +53,10 @@ const routes: Routes = [{
     {
       path: 'can-fleet',
       component: CanSwarmComponent
+    },
+    {
+      path: 'rzo',
+      component: RzoComponent,
     },
     {
       path: '**',

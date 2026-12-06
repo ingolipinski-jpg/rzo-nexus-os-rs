@@ -33,6 +33,8 @@ pub enum Variant {
     AxeGamma,
     /// NerdAxeGaia: TPS546 and the LDO (kept on until the shutdown)
     AxeGaia,
+    /// Nexus: native TPS546, total rail, independent LDO and reset.
+    Nexus,
 }
 
 impl Variant {
@@ -43,6 +45,7 @@ impl Variant {
             Variant::Axe => c"nerd*axe",
             Variant::AxeGamma => c"nerdaxeGamma",
             Variant::AxeGaia => c"nerdaxeGaia",
+            Variant::Nexus => c"rzo_nexus",
         }
     }
 }
@@ -69,6 +72,13 @@ pub trait Hw {
     fn ldo(&mut self, on: bool);
     fn asic_reset(&mut self, released: bool);
     fn delay_ms(&mut self, ms: u32);
+    // Existing board hooks remain unchanged. Nexus checks actual GPIO return codes.
+    fn checked_ldo(&mut self, on: bool) -> bool { self.ldo(on); true }
+    fn checked_reset(&mut self, released: bool) -> bool { self.asic_reset(released); true }
+    fn checked_baud(&mut self, baud: c_int) -> bool { self.serial_set_baud(baud); true }
+    fn checked_clear(&mut self) -> bool { self.serial_clear(); true }
+    /// Nexus: verify the measured rail after its normal settling delay.
+    fn nexus_rail_ok(&mut self, _expected: f32) -> bool { false }
     fn buck_init(&mut self, phases: c_int, imax: c_int, ifault: f32) -> bool;
     fn buck_set_vout(&mut self, volts: f32) -> bool;
     fn buck_disable(&mut self) -> bool;
@@ -188,7 +198,7 @@ pub fn set_voltage(hw: &mut impl Hw, v: Variant, volts: f32, limits: &Limits) ->
             hw.vreg(true);
             true
         }
-        Variant::AxeGamma | Variant::AxeGaia => {
+        Variant::AxeGamma | Variant::AxeGaia | Variant::Nexus => {
             // the TPS546 switches its output off at 0 V
             log!(
                 Info,
@@ -203,6 +213,9 @@ pub fn set_voltage(hw: &mut impl Hw, v: Variant, volts: f32, limits: &Limits) ->
 
 /// `initAsics()`: power up and enumerate the ASICs.
 pub fn init_asics(hw: &mut impl Hw, v: Variant, p: &Params) -> bool {
+    if v == Variant::Nexus {
+        return init_nexus(hw, p);
+    }
     let tag = v.tag();
     let init_volts = p.init_voltage_mv.max(p.asic_voltage_mv) as f32 / 1000.0;
     let final_volts = p.asic_voltage_mv as f32 / 1000.0;
@@ -244,6 +257,7 @@ pub fn init_asics(hw: &mut impl Hw, v: Variant, p: &Params) -> bool {
             set_voltage(hw, v, init_volts, &p.limits);
             hw.delay_ms(500);
         }
+        Variant::Nexus => unreachable!("handled above"),
         Variant::Rev7 => {
             hw.vreg(false);
             hw.ldo(false);
@@ -302,8 +316,70 @@ pub fn init_asics(hw: &mut impl Hw, v: Variant, p: &Params) -> bool {
     true
 }
 
+/// Normal startup, using the existing board power interface. No separate
+/// commissioning state or persistent permission. Failure is reported and the
+/// same shutdown path is used; a later ordinary resume can retry.
+fn init_nexus<H: Hw>(hw: &mut H, p: &Params) -> bool {
+    let run = |hw: &mut H| -> bool {
+        let initial = p.init_voltage_mv.max(p.asic_voltage_mv) as f32 / 1000.0;
+        let final_v = p.asic_voltage_mv as f32 / 1000.0;
+        if p.asic_count != 2 || !validate_voltage(initial, &p.limits)
+            || !validate_voltage(final_v, &p.limits) || final_v <= 0.0
+        { return false; }
+        // Assert reset first and attempt every off action independently.
+        // The stock log confirms the 250 ms LDO-off and 100 ms LDO-on delays,
+        // not the electrical pin roles. Keep the existing pin assignments.
+        let reset = hw.checked_reset(false);
+        let off = hw.buck_disable();
+        let ldo = hw.checked_ldo(false);
+        if !(reset && off && ldo) {
+            log!(Error, c"rzo_nexus", "Startup power-off failed: reset={reset}, buck={off}, ldo={ldo}");
+            return false;
+        }
+        hw.delay_ms(250);
+        if !hw.checked_ldo(true) { return false; }
+        hw.delay_ms(100);
+        if !hw.buck_init(p.num_phases, p.imax, p.ifault)
+            || !set_voltage(hw, Variant::Nexus, initial, &p.limits) { return false; }
+        hw.delay_ms(500);
+        if !hw.nexus_rail_ok(initial) || !hw.checked_reset(true) { return false; }
+        hw.delay_ms(250);
+        if !hw.checked_baud(crate::drivers::serial::BOOT_BAUD) || !hw.checked_clear() { return false; }
+        let chips = hw.asic_init(p.asic_frequency, p.asic_count, p.max_difficulty, p.vr_frequency);
+        hw.state(STATE_CHIPS_DETECTED, chips);
+        if chips != p.asic_count { return false; }
+        let baud = hw.asic_max_baud();
+        if baud <= 0 { return false; }
+        hw.delay_ms(500);
+        if !hw.checked_baud(baud) || !hw.checked_clear() { return false; }
+        hw.delay_ms(500);
+        if !set_voltage(hw, Variant::Nexus, final_v, &p.limits) { return false; }
+        hw.delay_ms(500);
+        hw.nexus_rail_ok(final_v)
+    };
+    if !run(hw) {
+        log!(Error, c"rzo_nexus", "ASIC startup failed; check preceding hardware errors and detected chip count");
+        shutdown(hw, Variant::Nexus, &p.limits);
+        return false;
+    }
+    hw.state(STATE_BUCK_INITIALIZED, 1);
+    hw.state(STATE_INITIALIZED, 1);
+    true
+}
+
 /// `shutdown()`: voltage off, LDOs off.
 pub fn shutdown(hw: &mut impl Hw, v: Variant, limits: &Limits) {
+    if v == Variant::Nexus {
+        // Try all three actions even if one of them fails.
+        let reset = hw.checked_reset(false);
+        let off = hw.buck_disable();
+        let ldo = hw.checked_ldo(false);
+        if !(reset && off && ldo) {
+            log!(Error, c"rzo_nexus", "Shutdown command failed: reset={reset}, buck={off}, ldo={ldo}");
+        }
+        hw.state(STATE_SHUTDOWN, 1);
+        return;
+    }
     set_voltage(hw, v, 0.0, limits);
     // (the NerdAxe/NerdAxeGamma have no LDO switch)
     if !matches!(v, Variant::Axe | Variant::AxeGamma) {

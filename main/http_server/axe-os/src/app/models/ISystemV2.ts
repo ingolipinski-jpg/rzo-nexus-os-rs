@@ -12,6 +12,22 @@ export interface ISystemV2Memory {
     freeHeapInt: number;
 }
 
+export interface INexusHardware {
+    processor: string;
+    flashBytes: number | null;
+    psramBytes: number | null;
+    expectedAsics: number;
+    detectedAsics: number;
+    asicInitialized: boolean;
+    tps546IdConfirmed: boolean | null;
+    temperatures: (number | null)[];
+    fans: { status: string; rpm: number | null }[];
+    ethernetDetected: boolean;
+    ethernetLink: boolean;
+    ethernetHasIp: boolean;
+    wifiHasIp: boolean;
+}
+
 export interface ISystemV2 {
     deviceModel: string;
     asicModel: string;
@@ -22,4 +38,5 @@ export interface ISystemV2 {
     lastResetReason: string;
     network: ISystemV2Network;
     memory: ISystemV2Memory;
+    hardware?: INexusHardware;
 }

@@ -18,6 +18,9 @@ pub mod boot;
 pub mod boot_firmware;
 pub mod power;
 pub mod profile;
+pub mod nexus_reference;
+pub mod nexus_telemetry;
+pub(crate) mod nexus_inventory_cache;
 
 use crate::idf::idf_const;
 use crate::mining::asic::driver::api::Handle as Asics;
@@ -47,6 +50,8 @@ const QAXE_ASIC_RST: c_int = 1;
 const AXE_PWR_EN: c_int = 10;
 const AXE_ASIC_RST: c_int = 1;
 const GAIA_LDO_EN: c_int = 12;
+const NEXUS_LDO_EN: c_int = nexus_reference::STOCK.gpio_candidates[0] as c_int;
+const NEXUS_ASIC_RST: c_int = nexus_reference::STOCK.gpio_candidates[1] as c_int;
 // Q1370/Q1373: FXL6408 pins
 const EXP_ASIC_RESET: u8 = 0;
 const EXP_VREG: u8 = 1;
@@ -154,6 +159,15 @@ fn gpio_output(pin: c_int, level: bool) {
     }
 }
 
+fn nexus_output_low(pin: c_int) -> bool {
+    unsafe {
+        sys::gpio_pad_select_gpio(pin as u32);
+        sys::gpio_set_level(pin, 0) == 0
+            && sys::gpio_set_direction(pin, GPIO_MODE_OUTPUT) == 0
+            && sys::gpio_set_level(pin, 0) == 0
+    }
+}
+
 fn gpio_set(pin: c_int, level: bool) {
     // SAFETY: plain ESP-IDF GPIO call on a board pin number, no pointers
     unsafe { sys::gpio_set_level(pin, level as u32) };
@@ -180,6 +194,13 @@ const GAIA_ETH: EthPins = EthPins {
     mosi: 3,
     miso: 16,
     cs: 21,
+};
+
+const NEXUS_ETH: EthPins = EthPins {
+    sclk: nexus_reference::STOCK.ethernet_pins[2] as c_int,
+    mosi: nexus_reference::STOCK.ethernet_pins[0] as c_int,
+    miso: nexus_reference::STOCK.ethernet_pins[1] as c_int,
+    cs: nexus_reference::STOCK.ethernet_pins[3] as c_int,
 };
 
 fn eth_probe(p: &EthPins) -> bool {
@@ -263,6 +284,7 @@ enum Buck {
     Tps536x7(Tps536x7),
     /// the NerdQAxe++ rev7 TPS546
     Rev7(Tps546),
+    Nexus(Tps546),
     /// the NerdAxe family's TPS546 (`tps546_dev()`), or none (NerdAxe)
     Axe,
 }
@@ -341,6 +363,7 @@ fn tag(id: BoardId) -> &'static CStr {
         NerdAxe => c"nerdaxe",
         NerdAxeGamma => c"nerdaxeGamma",
         NerdAxeGaia => c"nerdaxeGaia",
+        NexusS1_2 => c"rzo_nexus",
         _ => c"nerdqaxe+",
     }
 }
@@ -429,9 +452,13 @@ impl State {
         const TAG: &CStr = c"board";
         self.fan_perc = cfg_u16(b"fanspeed", crate::config::sdkconfig::FAN_SPEED as c_int) as f32;
         let l = self.limits();
+        let stored_mv = cfg_u16(b"asicvoltage", self.asic_voltage_mv) as u16;
+        let stored_mv = if self.id == NexusS1_2 {
+            nexus_reference::historical_effective_rail_mv(stored_mv)
+        } else { stored_mv };
         let (f, v) = board_core::clamp_settings(
             cfg_u16(b"asicfrequency", self.asic_frequency) as u16,
-            cfg_u16(b"asicvoltage", self.asic_voltage_mv) as u16,
+            stored_mv,
             &l,
         );
         self.asic_frequency = f;
@@ -491,6 +518,7 @@ impl State {
             NerdAxe => Variant::Axe,
             NerdAxeGamma => Variant::AxeGamma,
             NerdAxeGaia => Variant::AxeGaia,
+            NexusS1_2 => Variant::Nexus,
             _ if matches!(hw.buck, Buck::Rev7(_)) => Variant::Rev7,
             _ => Variant::Classic,
         }
@@ -507,6 +535,7 @@ struct PowerHw<'a> {
 impl power::Hw for PowerHw<'_> {
     fn vreg(&mut self, on: bool) {
         match self.id {
+            NexusS1_2 => {}, // PMBus OPERATION, no separate VREG GPIO
             id if is_axe(id) => gpio_set(AXE_PWR_EN, !on),
             id if is_q1370(id) => {
                 self.hw.io.write(&mut Master, EXP_VREG, on);
@@ -518,6 +547,7 @@ impl power::Hw for PowerHw<'_> {
         match self.id {
             NerdAxe | NerdAxeGamma => {}
             NerdAxeGaia => gaia_ldo(on),
+            NexusS1_2 => gpio_set(NEXUS_LDO_EN, on),
             id if is_q1370(id) => {
                 self.hw.io.write(&mut Master, EXP_LDO, on);
             }
@@ -533,7 +563,9 @@ impl power::Hw for PowerHw<'_> {
         }
     }
     fn asic_reset(&mut self, released: bool) {
-        if is_q1370(self.id) {
+        if self.id == NexusS1_2 {
+            gpio_set(NEXUS_ASIC_RST, released);
+        } else if is_q1370(self.id) {
             self.hw.io.write(&mut Master, EXP_ASIC_RESET, released);
         } else if is_axe(self.id) {
             gpio_set(AXE_ASIC_RST, released);
@@ -544,17 +576,57 @@ impl power::Hw for PowerHw<'_> {
     fn delay_ms(&mut self, ms: u32) {
         delay_ms(ms)
     }
+    fn checked_ldo(&mut self, on: bool) -> bool {
+        if self.id == NexusS1_2 {
+            let ok = unsafe { sys::gpio_set_level(NEXUS_LDO_EN, on as u32) } == 0;
+            if !ok { log!(Error, c"rzo_nexus", "LDO GPIO write failed"); }
+            ok
+        } else { self.ldo(on); true }
+    }
+    fn checked_reset(&mut self, released: bool) -> bool {
+        if self.id == NexusS1_2 {
+            let ok = unsafe { sys::gpio_set_level(NEXUS_ASIC_RST, released as u32) } == 0;
+            if !ok { log!(Error, c"rzo_nexus", "ASIC reset GPIO write failed"); }
+            ok
+        } else { self.asic_reset(released); true }
+    }
+    fn checked_baud(&mut self, baud: c_int) -> bool {
+        crate::drivers::serial::set_baud_checked(baud)
+    }
+    fn checked_clear(&mut self) -> bool {
+        crate::drivers::serial::clear_checked()
+    }
+    fn nexus_rail_ok(&mut self, expected: f32) -> bool {
+        let Buck::Nexus(d) = &self.hw.buck else { return false; };
+        let measured = d.vout_total(&mut SmBus);
+        let vin = d.vin(&mut SmBus);
+        let iout = d.iout(&mut SmBus);
+        let temp = d.temperature(&mut SmBus);
+        let fault = crate::power::task::nexus_power_fault(vin, iout, measured, temp);
+        // Already holding the board hardware lock: read the driver directly,
+        // never call Board::fault() here (it would acquire that lock again).
+        let [byte, oc, ov, input, thermal] = [STATUS_BYTE, STATUS_IOUT, STATUS_VOUT, STATUS_INPUT, STATUS_TEMPERATURE]
+            .map(|reg| d.status_reg(&mut SmBus, reg));
+        let (pmbus_fault, status) = board_core::nexus_pmbus_fault(byte, oc, ov, input, thermal);
+        let ok = crate::power::task::nexus_rail_matches(expected, measured) && fault == 0 && pmbus_fault == 0;
+        if !ok {
+            log!(Error, c"rzo_nexus", "Startup rail/telemetry failure: requested={expected} measured={measured} vin={vin} iout={iout} temp={temp} fault={fault} pmbus_fault={pmbus_fault} status={status:08x} thermal={thermal:02x}");
+        } else {
+            log!(Info, c"rzo_nexus", "Startup rail verified: requested={expected} measured={measured} vin={vin} iout={iout} temp={temp} status={status:08x}");
+        }
+        ok
+    }
     fn buck_init(&mut self, phases: c_int, imax: c_int, ifault: f32) -> bool {
         match &mut self.hw.buck {
             Buck::Tps536x7(d) => d.init(&mut SmBus, phases, imax, ifault),
-            Buck::Rev7(d) => d.init(&mut SmBus) == 0,
+            Buck::Rev7(d) | Buck::Nexus(d) => d.init(&mut SmBus) == 0,
             Buck::Axe => true,
         }
     }
     fn buck_set_vout(&mut self, volts: f32) -> bool {
         match &self.hw.buck {
             Buck::Tps536x7(d) => d.set_vout(&mut SmBus, volts),
-            Buck::Rev7(d) => d.set_vout(&mut SmBus, volts),
+            Buck::Rev7(d) | Buck::Nexus(d) => d.set_vout(&mut SmBus, volts),
             Buck::Axe => axe_tps().set_vout(&mut SmBus, volts),
         }
     }
@@ -562,7 +634,7 @@ impl power::Hw for PowerHw<'_> {
         match &self.hw.buck {
             // the TPS53647 has no disable (BuckConverter::disable_vout())
             Buck::Tps536x7(_) => true,
-            Buck::Rev7(d) => d.disable_vout(&mut SmBus),
+            Buck::Rev7(d) | Buck::Nexus(d) => d.disable_vout(&mut SmBus),
             Buck::Axe => axe_tps().set_vout(&mut SmBus, 0.0),
         }
     }
@@ -585,11 +657,27 @@ impl power::Hw for PowerHw<'_> {
         max_difficulty: u32,
         vr_frequency: u32,
     ) -> c_int {
+        if self.id == NexusS1_2 {
+            return self.b.with_asic(0, |a| {
+                a.driver().reset();
+                let mut uart = crate::drivers::serial::NexusStartupUart;
+                match crate::mining::asic::nexus_startup::initialize(a.driver(), &mut uart, max_difficulty, vr_frequency) {
+                    Ok(()) => 2,
+                    Err(e) => { log!(Error, c"rzo_nexus", "BM1373 initialization: {e:?}"); 0 }
+                }
+            });
+        }
         self.b.with_asic(0, |a| {
             a.run(|d, u| d.init(u, count as u16, max_difficulty, vr_frequency)) as c_int
         })
     }
     fn asic_max_baud(&mut self) -> c_int {
+        if self.id == NexusS1_2 {
+            return self.b.with_asic(0, |a| {
+                let mut uart = crate::drivers::serial::NexusStartupUart;
+                crate::mining::asic::nexus_startup::max_baud(a.driver(), &mut uart).unwrap_or(0)
+            });
+        }
         self.b.with_asic(0, |a| a.run(|d, u| d.set_max_baud(u)))
     }
     fn state(&mut self, what: c_int, value: c_int) {
@@ -597,7 +685,15 @@ impl power::Hw for PowerHw<'_> {
         match what {
             power::STATE_BUCK_INITIALIZED => s.buck_initialized = true,
             power::STATE_CHIPS_DETECTED => s.chips_detected = value,
-            power::STATE_INITIALIZED => s.initialized = true,
+            power::STATE_INITIALIZED => {
+                s.initialized = true;
+                if self.id == NexusS1_2 { s.shutdown = false; }
+            }
+            power::STATE_SHUTDOWN if self.id == NexusS1_2 => {
+                s.initialized = false;
+                s.buck_initialized = false;
+                s.shutdown = true;
+            }
             _ => s.shutdown = true,
         }
     }
@@ -665,7 +761,12 @@ impl Board {
         }
         let p = profile::profile(id, &detect);
 
-        if !is_axe(id) {
+        if id == NexusS1_2 {
+            hw.buck = Buck::Nexus(Tps546::nexus());
+            hw.has_eth = eth_probe(&NEXUS_ETH);
+            nexus_inventory_cache::record_ethernet_detected(hw.has_eth);
+            hw.vr_ok = false; // actual board setup has not run yet
+        } else if !is_axe(id) {
             let chip = match id {
                 NerdEko => Chip::Tps53667 {
                     no_phase_shedding: false,
@@ -763,6 +864,36 @@ impl Board {
             return self.init_axe(id, fan_invert, fan_perc);
         }
 
+        if id == NexusS1_2 {
+            let reset_ok = nexus_output_low(NEXUS_ASIC_RST);
+            let ldo_ok = nexus_output_low(NEXUS_LDO_EN);
+            if !(reset_ok && ldo_ok) {
+                log!(Error, t, "Nexus reset/LDO GPIO setup failed");
+                return false;
+            }
+            if crate::idf::i2c::init() != 0 {
+                log!(Error, t, "Nexus I2C initialization failed");
+                return false;
+            }
+            if !crate::drivers::serial::init_checked() {
+                log!(Error, t, "Nexus UART initialization failed");
+                return false;
+            }
+            let mut bus = Master;
+            for i in 0..2 {
+                let reading = crate::drivers::tmp1075::read_checked(&mut bus, i);
+                log!(Info, t, "Nexus temperature address 0x{:02x}: {:?}", 0x48 + i, reading);
+            }
+            if !crate::drivers::emc2302::init(&mut bus, fan_invert)
+                || !crate::drivers::emc2302::set_speed(&mut bus, 0, 1.0)
+                || !crate::drivers::emc2302::set_speed(&mut bus, 1, 1.0) {
+                log!(Error, t, "Nexus EMC2302 setup failed");
+                return false;
+            }
+            log!(Info, t, "Nexus fan controller: configured (tach measured during normal operation)");
+            self.hw().vr_ok = true;
+            return true;
+        }
         crate::drivers::serial::init();
         if crate::idf::i2c::init() != 0 {
             log!(Error, t, "I2C initializing failed");
@@ -979,6 +1110,12 @@ impl Board {
             (s.id, params)
         };
         let mut hw = self.hw();
+        if id == NexusS1_2 && !hw.vr_ok {
+            // Retry real failed board setup; no additional permission state.
+            drop(hw);
+            if !self.init() { return false; }
+            hw = self.hw();
+        }
         if is_axe(id) && !hw.vr_ok {
             log!(
                 Error,
@@ -986,6 +1123,45 @@ impl Board {
                 "voltage regulator not initialized, not powering the ASICs"
             );
             return false;
+        }
+        if id == NexusS1_2 {
+            // The fan task may have idled them while awaiting the pool.
+            let mut bus = Master;
+            let fan0 = crate::drivers::emc2302::set_speed(&mut bus, 0, 1.0);
+            let fan1 = crate::drivers::emc2302::set_speed(&mut bus, 1, 1.0);
+            if !(fan0 && fan1) {
+                log!(Error, tag(id), "Nexus startup fan command failed");
+                power::shutdown(&mut PowerHw { b: self, id, hw: &mut hw }, Variant::Nexus, &params.limits);
+                return false;
+            }
+            // Allow the fitted fan to spin up. The second fan is optional;
+            // a speed command alone is not evidence that cooling is working.
+            let mut attempt = 0;
+            let rotating = crate::drivers::emc2302::wait_for_startup_tach(|| {
+                use crate::drivers::emc2302::{tach, Tach};
+                attempt += 1;
+                let a = tach(&mut bus, 0);
+                // The second channel is optional; do not make a working
+                // primary fan wait for a failed secondary bus transaction.
+                let b = if matches!(a, Tach::Rotating(_)) { None }
+                    else { Some(tach(&mut bus, 1)) };
+                log!(Info, tag(id), "Nexus startup tach attempt {attempt}: fan0={a:?} fan1={b:?}");
+                matches!(a, Tach::Rotating(_)) || matches!(b, Some(Tach::Rotating(_)))
+            }, delay_ms);
+            if !rotating {
+                log!(Error, tag(id), "Nexus startup: no valid fan tach signal");
+                crate::system::set_error(crate::system::error::FAN_FAULT, 0);
+                power::shutdown(&mut PowerHw { b: self, id, hw: &mut hw }, Variant::Nexus, &params.limits);
+                return false;
+            }
+            // Both temperature sensors must respond before rail enable, on boot and resume.
+            let chip = crate::drivers::tmp1075::read_temperature_checked(0).unwrap_or(f32::NAN);
+            let vr = crate::drivers::tmp1075::read_temperature_checked(1).unwrap_or(f32::NAN);
+            if !crate::power::task::nexus_start_temperatures_ok(chip, vr) {
+                log!(Error, tag(id), "Nexus startup temperature fault: chip={chip} vr={vr}");
+                power::shutdown(&mut PowerHw { b: self, id, hw: &mut hw }, Variant::Nexus, &params.limits);
+                return false;
+            }
         }
         let v = self.state().variant(&hw);
         power::init_asics(
@@ -1105,6 +1281,10 @@ impl Board {
             if ch == 0 {
                 crate::drivers::emc2101::set_speed(&mut crate::drivers::i2c::Master, perc);
             }
+        } else if self.id() == NexusS1_2 {
+            // Verify the live duty register; tach and existing fault handling
+            // remain independent of this diagnostic readback.
+            crate::drivers::emc2302::set_speed_observed(&mut crate::drivers::i2c::Master, ch, perc);
         } else {
             crate::drivers::emc2302::set_speed(&mut crate::drivers::i2c::Master, ch, perc);
         }
@@ -1119,6 +1299,11 @@ impl Board {
     pub fn fan_rpm(&self, ch: c_int) -> u16 {
         if is_axe(self.id()) {
             crate::drivers::emc2101::speed(&mut crate::drivers::i2c::Master)
+        } else if self.id() == NexusS1_2 && (0..=1).contains(&ch) {
+            use crate::drivers::emc2302::{speed_observed, Tach};
+            let (rpm, tach) = speed_observed(&mut Master, ch).unwrap_or((0, Tach::IoError));
+            nexus_inventory_cache::record_tach(ch as usize, tach);
+            rpm
         } else {
             crate::drivers::emc2302::speed(&mut crate::drivers::i2c::Master, ch).unwrap_or(0)
         }
@@ -1139,6 +1324,12 @@ impl Board {
             (s.id, s.num_temp_sensors, s.initialized)
         };
         match id {
+            NexusS1_2 => {
+                if index != 0 { return f32::NAN; }
+                let value = crate::drivers::tmp1075::read_temperature_checked(0);
+                nexus_inventory_cache::record_temperature(0, value);
+                value.unwrap_or(f32::NAN)
+            }
             NerdAxe => {
                 if index > 0 {
                     0.0
@@ -1191,6 +1382,11 @@ impl Board {
     pub fn vr_temp(&self) -> f32 {
         let id = self.id();
         match id {
+            NexusS1_2 => {
+                let value = crate::drivers::tmp1075::read_temperature_checked(1);
+                nexus_inventory_cache::record_temperature(1, value);
+                value.unwrap_or(f32::NAN)
+            }
             NerdAxe => 0.0,
             NerdAxeGamma | NerdAxeGaia => {
                 let t = axe_tps().temperature(&mut SmBus);
@@ -1222,7 +1418,7 @@ impl Board {
     pub fn vr_temp_internal(&self) -> f32 {
         match &self.hw().buck {
             Buck::Tps536x7(d) => d.temperature(&mut SmBus),
-            Buck::Rev7(d) => d.temperature(&mut SmBus),
+            Buck::Rev7(d) | Buck::Nexus(d) => d.temperature(&mut SmBus),
             Buck::Axe => 0.0,
         }
     }
@@ -1265,6 +1461,18 @@ impl Board {
                     4 => d.iout(&mut SmBus),
                     _ => d.pout(&mut SmBus),
                 },
+                Buck::Nexus(d) => match what {
+                    0 => d.vin(&mut SmBus),
+                    1 => {
+                        let vin = d.vin(&mut SmBus);
+                        if vin > 0.0 { (d.pout(&mut SmBus) * 1.1 + 4.0) / vin } else { f32::NAN }
+                    }
+                    // Stock formula is an estimate, not a physical input power sensor.
+                    2 => d.pout(&mut SmBus) * 1.1 + 4.0,
+                    3 => d.vout_total(&mut SmBus),
+                    4 => d.iout(&mut SmBus),
+                    _ => d.pout(&mut SmBus),
+                },
                 Buck::Rev7(d) => match what {
                     0 => d.vin(&mut SmBus),
                     1 => d.iin(&mut SmBus),
@@ -1286,7 +1494,7 @@ impl Board {
         }
         match &self.hw().buck {
             Buck::Tps536x7(d) => d.status(&mut SmBus),
-            Buck::Rev7(d) => d.print_status(&mut SmBus),
+            Buck::Rev7(d) | Buck::Nexus(d) => d.print_status(&mut SmBus),
             Buck::Axe => {}
         }
     }
@@ -1379,6 +1587,11 @@ impl Board {
         match &hw.buck {
             Buck::Tps536x7(d) => regs(&|reg| d.status_reg(&mut SmBus, reg)),
             Buck::Rev7(d) => regs(&|reg| d.status_reg(&mut SmBus, reg)),
+            Buck::Nexus(d) => {
+                let [byte, iout, vout, input, temp] = [STATUS_BYTE, STATUS_IOUT, STATUS_VOUT, STATUS_INPUT, STATUS_TEMPERATURE]
+                    .map(|reg| d.status_reg(&mut SmBus, reg));
+                board_core::nexus_pmbus_fault(byte, iout, vout, input, temp)
+            }
             // NerdAxeGamma/Gaia: the TPS546 once initialized (the NerdAxe
             // has none)
             Buck::Axe if axe_tps().initialized() => {
@@ -1394,7 +1607,7 @@ impl Board {
         let hw = self.hw();
         match id {
             Q1370 => true,
-            Q1373 | NerdAxeGaia => hw.has_eth,
+            Q1373 | NerdAxeGaia | NexusS1_2 => hw.has_eth,
             NerdAxe | NerdAxeGamma => false,
             _ => hw.hat_detected,
         }
@@ -1406,6 +1619,7 @@ impl Board {
         let hw = self.hw();
         match id {
             NerdAxeGaia => Some(GAIA_ETH),
+            NexusS1_2 => Some(NEXUS_ETH),
             NerdAxe | NerdAxeGamma | Q1370 | Q1373 => None,
             // the CAN HAT uses GPIO16/21; the temperature muxes' select
             // lines are GPIO2/12 (SCLK/MOSI)
@@ -1419,6 +1633,15 @@ impl Board {
     /// `detectEthernet()`: probes the HAT once everything sharing its pins
     /// is known.
     pub fn detect_ethernet(&self) {
+        if self.id() == NexusS1_2 {
+            // Retry an unsuccessful early probe before the second eth_init hook.
+            if !self.has_ethernet() {
+                let detected = eth_probe(&NEXUS_ETH);
+                self.hw().has_eth = detected;
+                nexus_inventory_cache::record_ethernet_detected(detected);
+            }
+            return;
+        }
         if is_axe(self.id()) {
             return;
         }
@@ -1430,14 +1653,14 @@ impl Board {
     pub fn has_can_extension(&self) -> bool {
         match self.id() {
             Q1370 | Q1373 => true,
-            id if is_axe(id) => false,
+            id if is_axe(id) || id == NexusS1_2 => false,
             _ => self.hw().has_can_ext,
         }
     }
 
     pub fn is_can_slave(&self) -> bool {
         let id = self.id();
-        if is_axe(id) {
+        if is_axe(id) || id == NexusS1_2 {
             return false;
         }
         let hw = self.hw();
@@ -1484,7 +1707,7 @@ impl Board {
     pub fn can_pins(&self) -> (c_int, c_int) {
         match self.id() {
             Q1370 | Q1373 => (1, 10),
-            id if is_axe(id) => (-1, -1),
+            id if is_axe(id) || id == NexusS1_2 => (-1, -1),
             _ => (21, 16),
         }
     }
@@ -1593,7 +1816,7 @@ pub mod api {
         match b().id() {
             NerdAxe => 0,
             NerdQAxePlus | NerdOctaxePlus => 1,
-            NerdAxeGaia | Q1373 => 3,
+            NerdAxeGaia | Q1373 | NexusS1_2 => 3,
             _ => 2,
         }
     }
@@ -1810,6 +2033,20 @@ mod tests {
 
     fn board(id: BoardId) -> Board {
         Board::new(id)
+    }
+
+    #[test]
+    fn nexus_native_hardware_selection() {
+        let b = board(NexusS1_2);
+        assert!(!b.has_ethernet()); // host SPI probe fails, WiFi remains available
+        b.hw().has_eth = true;
+        assert!(b.has_ethernet());
+        assert_eq!(b.eth_pins(), Some(NEXUS_ETH));
+        assert!(!b.has_can_extension());
+        assert_eq!(b.can_pins(), (-1, -1));
+        let hw = b.hw();
+        assert!(matches!(hw.buck, Buck::Nexus(_)));
+        assert_eq!(b.state().variant(&hw), Variant::Nexus);
     }
 
     #[test]

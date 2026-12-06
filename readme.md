@@ -1,3 +1,53 @@
+<!-- RZO-PUBLIC-INTRO-START -->
+# RZO Nexus OS (Rust)
+
+Experimental open-source Bitcoin mining firmware for the **NexusS1_2 with two BM1373 ASICs**, derived from [NerdOS (Rust) by shufps](https://github.com/shufps/nerd-os-rs).
+
+**Status: alpha / source preview. This is not a hardware-qualified production release. Do not flash a binary intended for a different board or hardware revision.**
+
+## Target hardware
+
+| Item | Target / observed reference |
+| --- | --- |
+| Device identifier | `NexusS1_2` |
+| Build target | `NEXUSS1_2` |
+| ASICs | 2 × BM1373 |
+| MCU | ESP32-S3 |
+| Flash / PSRAM | 16 MiB / 8 MiB |
+| Power regulator | TPS546 |
+| Fan controller | EMC2302 |
+| Networking | Wi-Fi and W5500 Ethernet |
+| Stock firmware reference | `nexus.v1.0.4.4` |
+
+Only the above hardware configuration has been exercised on the project's test device. Other Nexus models, board revisions and other upstream boards have not been qualified with the RZO changes.
+
+## RZO changes
+
+- Nexus-specific board initialization, ASIC result decoding and voltage regulator handling.
+- ASIC register diagnostics, nonce validation and mining job lifecycle improvements.
+- Stratum V1 and V2 integration; direct Bitcoin Core GBT solo mining support inherited and extended from upstream.
+- Thermal management and fan monitoring; hardware protections retained.
+- RZO Cosmic web interface, device diagnostics and authenticated release update support.
+- Neutral pool defaults: the operator must configure their own pool and payout address. No intended developer fee.
+
+## Validation and limitations
+
+The private AP17.1 development firmware has run on one physical NexusS1_2 with approximately 10.1 TH/s at 750 MHz and estimated input power near 163 W. These are observations, not recommended settings or independently measured power figures. The current public-source preparation passed 554 Rust host tests on 2026-12-06. Host tests do not establish hardware safety. The public source differs from the private on-device build and has not yet been flashed or hardware-qualified. Real-device SV2, full GBT block submission, recent PLL readback and fan tachometer changes, electrical limits, complete recovery/update behavior, and dependency security review require further validation. No public binary is approved by this document.
+
+## Source and builds
+
+Upstream base: `a6b0f0e3408406dc16094476ff65c9e82a312264` (NerdOS Rust). The original documentation below is retained for attribution and reference; its supported-board and flasher instructions describe the upstream project, not RZO hardware qualification. The Nexus build target is `NEXUSS1_2`. The public preparation completed an unsigned ESP32-S3 target build on 2026-12-06. See [RZO build notes](RZO-BUILD.md) for the tested build commands and limitations. The exact publication commit still requires review; portable signed releases are not yet qualified. Never include a device configuration partition, private signing key, RPC credentials or core dump in a public release. A valid signed update requires the matching application and WWW partition and an appropriate trust key.
+
+## License and credits
+
+GPL-3.0; see [LICENSE](LICENSE). RZO Nexus OS is a modified version of NerdOS (Rust), with RZO changes developed in 2026. All original copyright notices and upstream credits are retained. The project is independent and is not an official Nexus manufacturer release. The upstream project and the wider open-source mining community are credited for the original architecture, libraries and firmware.
+
+---
+
+## Original NerdOS (Rust) documentation (upstream reference)
+
+<!-- RZO-PUBLIC-INTRO-END -->
+
 [![](https://dcbadge.vercel.app/api/server/3E8ca2dkcC)](https://discord.gg/3E8ca2dkcC)
 
 # NerdOS (Rust)

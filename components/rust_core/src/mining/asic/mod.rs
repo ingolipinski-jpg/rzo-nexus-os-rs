@@ -9,6 +9,8 @@
 //! * a version rolling frequency of 0 gives no register value.
 
 pub mod driver;
+pub mod nexus_result;
+pub mod nexus_startup;
 pub mod ramp;
 
 /// `asic_chip_t` (`asic_driver.h`)
@@ -320,6 +322,29 @@ mod tests {
         let mut bad = ok;
         bad[1] = 0x56;
         assert!(parse_response(Chip::Bm1368, 2, &bad).is_none());
+    }
+
+    #[test]
+    fn nexus_pll_reference_words_at_750_and_800_mhz() {
+        let a = pll_settings(750.0).unwrap();
+        let b = pll_settings(800.0).unwrap();
+        assert_eq!(a.data, [0, 0x08, 0x40, 0xb4, 0x02, 0x20]);
+        assert_eq!(b.data, [0, 0x08, 0x50, 0xc0, 0x02, 0x20]);
+        assert_eq!(a.actual, 750.0);
+        assert_eq!(b.actual, 800.0);
+    }
+
+    #[test]
+    fn nexus_pll_synthetic_register_responses_preserve_word_and_chip() {
+        // Synthetic parser fixtures, not captured hardware readbacks.
+        for (addr, index) in [(0u8, 0), (16u8, 1)] {
+            let frame = [0xaa, 0x55, 0xc0, 0xb4, 0x02, 0x20, addr, 0x08, 0, 0, 0];
+            let r = parse_response(Chip::Bm1373, 16, &frame).unwrap();
+            assert_eq!(r.is_reg_resp, 1);
+            assert_eq!(r.reg, 0x08);
+            assert_eq!(r.asic_nr, index);
+            assert_eq!(r.data, 0xc0b40220);
+        }
     }
 
     #[test]

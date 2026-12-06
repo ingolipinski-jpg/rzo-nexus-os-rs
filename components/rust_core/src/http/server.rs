@@ -8,7 +8,7 @@
 //! handlers are in the `http_*` modules.
 
 use core::ffi::{c_int, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use crate::http::routes::{self, flag, Handler, Method, Route, ROUTES};
@@ -17,6 +17,10 @@ use crate::idf::{EspErr, ESP_FAIL, ESP_OK};
 use crate::log::log;
 
 const TAG: &CStr = c"http_server";
+const DIAG: &CStr = c"rzo_http";
+static OPENED: AtomicU32 = AtomicU32::new(0);
+static CLOSED: AtomicU32 = AtomicU32::new(0);
+static CLOSE_QUEUE_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 /// `SCRATCH_BUFSIZE`
 pub const SCRATCH_SIZE: usize = 16384;
@@ -218,7 +222,14 @@ pub fn send_json(req: &mut Request, json: &[u8]) -> EspErr {
 
 fn recovery_handler(req: &mut Request) -> EspErr {
     req.set_type(c"text/html; charset=UTF-8");
-    req.send(RECOVERY_PAGE);
+    if crate::ota::release::nexus() {
+        let expected = option_env!("RZO_WWW_SHA256").filter(|h| crate::ota::release::hex32(h).is_some()).unwrap_or("not configured: USB recovery required");
+        let page = include_str!("rzo_recovery.html").replace("__EXPECTED_SHA256__", expected);
+        req.set_hdr(c"Cache-Control", c"no-store");
+        req.send(page.as_bytes());
+    } else {
+        req.send(RECOVERY_PAGE);
+    }
     ESP_OK
 }
 
@@ -228,14 +239,27 @@ fn options_handler(req: &mut Request) -> EspErr {
     ESP_OK
 }
 
-/// Closes the connection after the response (`ConGuard`).
-fn close_after(req: &mut Request) {
+/// Queue a close only for successful handlers. On failure, return an error
+/// to ESP-IDF, which owns the session and closes it on handler failure.
+/// Never queue a second close for an already failed handler.
+fn close_after(req: &mut Request, result: EspErr) -> EspErr {
+    if result != ESP_OK {
+        return result;
+    }
     let fd = req.sockfd();
     let s = server();
-    if fd >= 0 && !s.is_null() {
-        // SAFETY: the running server and one of its sockets
-        unsafe { httpd::httpd_sess_trigger_close(s, fd) };
+    let e = if fd >= 0 && !s.is_null() {
+        // SAFETY: the running server and the current request's socket.
+        unsafe { httpd::httpd_sess_trigger_close(s, fd) }
+    } else {
+        ESP_FAIL
+    };
+    if e != ESP_OK {
+        let n = CLOSE_QUEUE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+        log!(Warn, DIAG, "close queue failed fd={} err={} failures={}", fd, e, n);
+        return ESP_FAIL;
     }
+    ESP_OK
 }
 
 /// Unknown URIs: a redirect to `/` (captive portal).
@@ -245,21 +269,31 @@ unsafe extern "C" fn not_found_handler(req: *mut Req, _: httpd::ErrCode) -> EspE
     req.set_status(c"302 Temporary Redirect");
     req.set_hdr(c"Location", c"/");
     // iOS needs content to detect a captive portal
-    req.send(b"Redirect to the captive portal");
+    let r = req.send(b"Redirect to the captive portal");
     log!(Info, TAG, "Redirecting to root");
-    close_after(&mut req);
-    ESP_OK
+    close_after(&mut req, r)
 }
 
 unsafe extern "C" fn close_cb(_: httpd::Handle, fd: c_int) {
     // our web socket being closed resets the logging
     crate::http::ws::on_close(fd);
     if fd >= 0 {
-        httpd::lwip_close(fd);
+        let e = httpd::lwip_close(fd);
+        let n = CLOSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if e != 0 || n % 16 == 0 {
+            log!(Info, DIAG, "close fd={} rc={} opened={} closed={} queue_errors={}",
+                fd, e, OPENED.load(Ordering::Relaxed), n,
+                CLOSE_QUEUE_ERRORS.load(Ordering::Relaxed));
+        }
     }
 }
 
-unsafe extern "C" fn open_cb(_: httpd::Handle, _: c_int) -> EspErr {
+unsafe extern "C" fn open_cb(_: httpd::Handle, fd: c_int) -> EspErr {
+    let n = OPENED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 16 == 0 {
+        log!(Info, DIAG, "open fd={} opened={} closed={} queue_errors={}",
+            fd, n, CLOSED.load(Ordering::Relaxed), CLOSE_QUEUE_ERRORS.load(Ordering::Relaxed));
+    }
     ESP_OK
 }
 
@@ -294,13 +328,21 @@ unsafe extern "C" fn trampoline(req: *mut Req) -> EspErr {
     let rc = &*((*req).user_ctx as *const RouteCtx);
     (*req).user_ctx = rc.ctx;
     let mut req = Request::from_raw(req);
-    if rc.route.flags & flag::CLOSE != 0 {
-        req.set_hdr(c"Connection", c"close");
-        let r = checks_and_handler(&mut req, rc);
-        close_after(&mut req);
-        return r;
+    let close = rc.route.flags & flag::CLOSE != 0;
+    let trace = matches!(rc.route.uri(), "/api/v2/system" | "/api/v2/settings" | "/api/v2/identify");
+    let start = crate::util::cutil::now_us();
+    if trace {
+        log!(Info, DIAG, "begin {} method={} fd={}", rc.route.uri(), req.method(), req.sockfd());
     }
-    checks_and_handler(&mut req, rc)
+    if close {
+        req.set_hdr(c"Connection", c"close");
+    }
+    let r = checks_and_handler(&mut req, rc);
+    let elapsed = (crate::util::cutil::now_us() - start) / 1000;
+    if trace || elapsed >= 500 || r != ESP_OK {
+        log!(Info, DIAG, "end {} elapsed_ms={} rc={}", rc.route.uri(), elapsed, r);
+    }
+    if close { close_after(&mut req, r) } else { r }
 }
 
 fn method(m: Method) -> httpd::Method {
@@ -388,7 +430,8 @@ unsafe fn register_routes() {
 /// `start_rest_server()`
 pub fn start() -> EspErr {
     // the web UI filesystem missing: recovery mode
-    if crate::http::files::init_fs() != ESP_OK {
+    if (crate::ota::release::nexus() && !crate::ota::upload::www_matches()) ||
+        crate::http::files::init_fs() != ESP_OK {
         ENTER_RECOVERY.store(true, Ordering::Release);
     }
 
@@ -413,6 +456,9 @@ pub fn start() -> EspErr {
     config.close_fn = Some(close_cb);
     config.open_fn = Some(open_cb);
 
+    if !recovery() {
+        crate::http::settings_worker::start();
+    }
     log!(Info, TAG, "Starting HTTP Server");
     let mut handle: httpd::Handle = core::ptr::null_mut();
     // SAFETY: `handle` and `config` are live locals; httpd copies the config

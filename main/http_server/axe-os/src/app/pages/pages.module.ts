@@ -1,3 +1,4 @@
+import { RzoComponent } from './rzo/rzo.component';
 import { NgModule } from '@angular/core';
 import { NbAlertModule, NbCardModule, NbIconModule, NbMenuModule } from '@nebular/theme';
 
@@ -21,6 +22,7 @@ import { CanSwarmModule } from './can-swarm/can-swarm.module';
 @NgModule({
   imports: [
     PagesRoutingModule,
+    RzoComponent,
     ThemeModule,
     NbMenuModule,
     TranslateModule,

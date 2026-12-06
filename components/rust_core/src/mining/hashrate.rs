@@ -22,6 +22,8 @@ const TAG: &CStr = c"hashrate_monitor";
 const PERIOD: Duration = Duration::from_millis(5000);
 pub const REG_NONCE_TOTAL_CNT: u8 = 0x90;
 pub const REG_HW_ERROR_CNT: u8 = 0x4c;
+/// PLL0 parameter readback (experimental on the Nexus BM1373).
+pub(crate) const REG_PLL0_PARAMETER: u8 = 0x08;
 
 /// A cumulative chip counter and its rate.
 #[derive(Clone, Copy, Default)]
@@ -30,6 +32,8 @@ struct Counter {
     prev: Option<(i64, u32)>,
     /// GH/s
     rate: f32,
+    /// Last completed counter interval, for observation only.
+    interval: Option<(u32, i64)>,
 }
 
 impl Counter {
@@ -41,6 +45,7 @@ impl Counter {
                 return;
             }
             let delta = counter.wrapping_sub(c);
+            self.interval = Some((delta, dt));
             self.rate = (delta as f64 * 4294967296.0 / dt as f64 / 1000.0) as f32;
         }
         self.prev = Some((now_us, counter));
@@ -114,6 +119,26 @@ impl Monitor {
             Some(c) => c.errors.update(counter, now_us),
             None => log!(Error, TAG, "error response for invalid asic {asic}"),
         }
+    }
+
+    /// Raw snapshots of the existing counter reads. No extra UART traffic.
+    fn counter_diagnostics(&self, now: i64) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (chip, c) in self.chips.iter().enumerate() {
+            for (reg, counter) in [(REG_NONCE_TOTAL_CNT, &c.hashes), (REG_HW_ERROR_CNT, &c.errors)] {
+                let raw = counter.prev.map_or_else(|| "unknown".into(), |(_, raw)| raw.to_string());
+                let age = counter.prev.map_or_else(|| "unknown".into(), |(t, _)| now.saturating_sub(t).to_string());
+                let (delta, dt) = counter.interval.map_or_else(
+                    || ("unknown".into(), "unknown".into()),
+                    |(delta, dt)| (delta.to_string(), dt.to_string()),
+                );
+                lines.push(format!(
+                    "chip={chip} reg=0x{reg:02x} raw={raw} delta={delta} interval_us={dt} age_us={age} rate_ghs={:.3}",
+                    counter.rate
+                ));
+            }
+        }
+        lines
     }
 
     /// After both counters were read: total (median filtered) and smoothed
@@ -195,6 +220,9 @@ pub trait Env {
     }
     /// Broadcast reset / read of a counter register (the replies come back
     /// through the result task).
+    fn counter_diagnostics_enabled(&self) -> bool {
+        false
+    }
     fn reset_counter(&mut self, reg: u8);
     fn read_counter(&mut self, reg: u8);
     fn sleep(&mut self, d: Duration) {
@@ -205,14 +233,19 @@ pub trait Env {
 /// The measurement loop (`HashrateMonitor::taskLoop()`).
 pub fn run(env: &mut impl Env) -> ! {
     env.sleep(Duration::from_millis(4000));
-    env.reset_counter(REG_NONCE_TOTAL_CNT);
+    let diagnostics = env.counter_diagnostics_enabled();
+    let mut diagnostic_cycle = 0u8;
+    let mut first = true;
     let mut next = Instant::now();
     loop {
         env.suspend_if_shutdown();
-        if env.park_if_paused() {
-            // a new chain: count from 0 again
+        // A monitor started during recovery must park before its first UART
+        // write, just like an already running monitor.
+        let parked = env.park_if_paused();
+        if first || parked {
             env.reset_counter(REG_NONCE_TOTAL_CNT);
             next = Instant::now();
+            first = false;
         }
         // two read-all bursts must not overlap (the second one truncates the
         // replies of the first): each gets its own settle time
@@ -223,6 +256,21 @@ pub fn run(env: &mut impl Env) -> ! {
 
         let line = with(Monitor::cycle);
         log!(Info, TAG, "{line}");
+        // Four short records every 30 s on the Nexus only, outside the lock.
+        if diagnostics {
+            diagnostic_cycle = (diagnostic_cycle + 1) % 6;
+            if diagnostic_cycle == 0 {
+                let now = now_us();
+                for line in with(|m| m.counter_diagnostics(now)) {
+                    log!(Info, c"rzo_counter", "{line}");
+                }
+                // Read-only PLL observation on the existing Nexus diagnostic cadence.
+                // Do not write, reset or reinterpret PLL parameters here. The
+                // existing result task owns RX; leave a separate response window.
+                env.read_counter(REG_PLL0_PARAMETER);
+                env.sleep(Duration::from_millis(500));
+            }
+        }
 
         // as vTaskDelayUntil(): fixed period, no catching up
         next += PERIOD;
@@ -296,6 +344,24 @@ mod tests {
         // invalid chip: ignored
         m.on_counter(2, 1, 1);
         m.on_counter(-1, 1, 1);
+    }
+
+    #[test]
+    fn nexus_counter_diagnostics_preserve_raw_baselines_wrap_and_age() {
+        let mut m = monitor(2);
+        assert!(m.counter_diagnostics(1).iter().all(|l| l.contains("raw=unknown delta=unknown interval_us=unknown age_us=unknown")));
+        m.on_counter(0, u32::MAX - 4, 1_000_000);
+        m.on_counter(0, 5, 6_000_000);
+        m.on_errors(0, 100, 1_500_000);
+        m.on_errors(0, 101, 6_500_000);
+        // An equal-time sample is ignored by both the rate and diagnostics.
+        m.on_counter(0, 999, 6_000_000);
+        let rows = m.counter_diagnostics(7_000_000);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].contains("chip=0 reg=0x90 raw=5 delta=10 interval_us=5000000 age_us=1000000"));
+        assert!(rows[1].contains("chip=0 reg=0x4c raw=101 delta=1 interval_us=5000000 age_us=500000"));
+        assert!(rows[2].contains("chip=1 reg=0x90 raw=unknown"));
+        assert!((m.chips[0].hashes.rate - 8.589935).abs() < 0.001);
     }
 
     #[test]

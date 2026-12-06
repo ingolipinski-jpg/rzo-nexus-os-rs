@@ -929,7 +929,7 @@ export class SystemComponent implements OnDestroy, AfterViewInit {
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `logs_${this.formatFilenameStamp(new Date())}.txt`;
+    a.download = `logs_redacted_${this.formatFilenameStamp(new Date())}.txt`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -950,7 +950,9 @@ export class SystemComponent implements OnDestroy, AfterViewInit {
       }
     }
 
-    return out.join('\n') + (out.length ? '\n' : '');
+    return '# RZO Nexus OS — sanitized log export\n' +
+      '# [POOL_HOST], [POOL_IP] and USER.WORKER are redacted values, not measured endpoints.\n' +
+      out.join('\n') + (out.length ? '\n' : '');
   }
 
   private cleanLogLineForExport(line: string): string {
@@ -965,23 +967,20 @@ export class SystemComponent implements OnDestroy, AfterViewInit {
     // --- Anonymize sensitive values for exported logs
 
     // stratum_api: replace params[0] with USER.WORKER
-    if (t.includes('stratum_api:') && t.includes('"params"')) {
+    if (t.includes('stratum_api:') && t.includes('"params"') && !/"method"\s*:\s*"mining\.notify"/.test(t)) {
       t = t.replace(/(\"params\"\s*:\s*\[\s*\")(?:[^\"]*)(\")/, '$1USER.WORKER$2');
     }
 
     // http_cors: hide client IP
-    t = t.replace(/(http_cors:\s*Client IP:\s*)([0-9]{1,3}(?:\.[0-9]{1,3}){3})/g, '$1127.0.0.1');
+    t = t.replace(/(http_cors:\s*Client IP:\s*)([0-9]{1,3}(?:\.[0-9]{1,3}){3})/g, '$1[CLIENT_IP]');
 
-    // ping task (pri): hide bytes-from IP
-    t = t.replace(/(ping task \(pri\):\s*\d+\s+bytes from\s*)([0-9]{1,3}(?:\.[0-9]{1,3}){3})/g, '$1127.0.0.1');
-
-    // ping task (pri): hide PING host + IP
-    t = t.replace(/(ping task \(pri\):\s*PING\s*)([^ ]+)(\s*\()([0-9]{1,3}(?:\.[0-9]{1,3}){3})(\)\s*:)/g, '$1locahost.host$3127.0.0.1$5');
-
-    // ping task (pri): hide ping statistics host
+    // Use explicit placeholders, never a plausible loopback address.
+    // Both pool tasks can use IPv4 or IPv6; keep timing/statistics intact.
+    t = t.replace(/(ping task \((?:pri|sec)\):\s*\d+\s+bytes from\s*)[^\s]+/g, '$1[POOL_IP]');
+    t = t.replace(/(ping task \((?:pri|sec)\):\s*PING\s*)[^ ]+(\s*\()[^)]+(\)\s*:)/g, '$1[POOL_HOST]$2[POOL_IP]$3');
     t = t.replace(
-      /(ping task \(pri\):\s*---\s*)(.+?)(\s+ping statistics\s*---)/g,
-      '$1Nerd*Pool$3'
+      /(ping task \((?:pri|sec)\):\s*---\s*)(.+?)(\s+ping statistics\s*---)/g,
+      '$1[POOL_HOST]$3'
     );
 
     // InfluxDB: normalize URL (host/port) and query params

@@ -102,6 +102,7 @@ pub enum BoardId {
     NerdOctaxeGamma,
     Q1370,
     Q1373,
+    NexusS1_2,
 }
 
 impl BoardId {
@@ -120,6 +121,7 @@ impl BoardId {
             9 => NerdOctaxeGamma,
             10 => Q1370,
             11 => Q1373,
+            12 => NexusS1_2,
             _ => return None,
         })
     }
@@ -522,6 +524,7 @@ pub fn profile(board: BoardId, d: &Detect) -> Profile {
                 }
             }
         }
+        NexusS1_2 => nexus(),
         Q1370 => q1370(),
         Q1373 => {
             let (f, v): (&'static [u32], &'static [u32]) = (&F_Q1373, &V_Q1373);
@@ -571,6 +574,59 @@ pub fn profile(board: BoardId, d: &Detect) -> Profile {
                 base
             }
         }
+    }
+}
+
+// AP4 stock-reference profile. Voltage is the entire ASIC rail. The
+// frequency/voltage range and gauge values still require physical validation.
+fn nexus() -> Profile {
+    Profile {
+        device_model: s(c"NexusS1_2"),
+        mining_agent: s(c"RZO-Nexus-OS"),
+        version: 1010,
+        asic_model: s(c"BM1373"),
+        asic_count: 2,
+        job_interval_ms: 500,
+        frequencies: &[400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 875, 900],
+        voltages: &[1800, 1850, 1900, 1950, 2000, 2050, 2100, 2150, 2200,
+                    2250, 2300, 2350, 2400, 2450, 2500, 2550, 2600],
+        default_frequency: 800,
+        default_voltage_mv: 2350,
+        abs_max_frequency: 900,
+        abs_min_voltage_mv: 1800,
+        abs_max_voltage_mv: 2600,
+        eco_frequency: 0,
+        eco_voltage_mv: 0,
+        init_voltage_mv: 2350,
+        // TPS546 uses its own stock configuration, not these TPS536x7 fields.
+        num_phases: 0,
+        imax: 90,
+        ifault: 100.0,
+        fan_invert_polarity: false,
+        fan_perc: 100.0,
+        flip_screen: false,
+        num_temp_sensors: 1, // 0x48 ASIC board, 0x49 regulator board
+        vr_max_temp: 105.0,
+        pid: [pid(55), pid(55)],
+        fan_mode0: 2,
+        num_fans: 2,
+        fan_labels: [s(c"Fan 1"), s(c"Fan 2")],
+        // Gauge ranges, not overcurrent protection thresholds. The actual
+        // fitted 15 A input fuse takes precedence over historical 22 A gauge.
+        max_pin: 180.0,
+        min_pin: 60.0,
+        max_vin: 13.0,
+        min_vin: 11.0,
+        min_current_a: 0.0,
+        max_current_a: 15.0,
+        max_difficulty: 2048,
+        min_difficulty: 512,
+        min_difficulty_dual_pool: 256,
+        swarm_color: s(c"#0080ff"),
+        default_theme: s(c"cosmic"),
+        vr_frequency: Chip::Bm1373.default_vr_frequency(),
+        has_hash_counter: true,
+        tps53667: false,
     }
 }
 

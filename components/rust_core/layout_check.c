@@ -13,6 +13,7 @@
 #include "esp_adc_cal.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
+#include "esp_flash.h"
 #include "esp_transport.h"
 #include "lwip/sockets.h"
 #include <errno.h>

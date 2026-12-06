@@ -10,8 +10,8 @@
 //!   at least the [`MIN_EXTRANONCE_SIZE`] the channel asked for and at most
 //!   32: fewer bytes repeat the extranonce2 counter and cut off the CAN
 //!   slave ID in its top bits, more does not fit the submit,
-//! * the extranonce2 of a share is decoded like `hex2bin` (invalid digits are
-//!   0).
+//! * share submissions must match the negotiated channel type and extranonce
+//!   size; malformed hex is rejected before serializing a frame.
 
 use std::collections::VecDeque;
 
@@ -19,6 +19,7 @@ use super::protocol as p;
 use crate::log::log;
 
 pub const PENDING_JOBS: usize = 8;
+pub(super) const OPEN_REQUEST_ID: u32 = 1;
 const MSG_SETUP_CONNECTION_SUCCESS: u8 = 0x01;
 const MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS: u8 = 0x11;
 const MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS: u8 = 0x14;
@@ -29,6 +30,8 @@ const MSG_SUBMIT_SHARES_ERROR: u8 = 0x1d;
 const MSG_SET_EXTRANONCE_PREFIX: u8 = 0x19;
 const MSG_SET_NEW_PREV_HASH: u8 = 0x20;
 const MSG_SET_TARGET: u8 = 0x21;
+const MSG_SET_GROUP_CHANNEL: u8 = 0x25;
+const MSG_CLOSE_CHANNEL: u8 = 0x18;
 const SETUP_SUCCESS_REQUIRES_FIXED_VERSION: u32 = 1 << 0;
 /// The extranonce size an extended channel asks for (spec 5.3.4: the least
 /// the miner needs; a pool that cannot give it refuses the channel with
@@ -108,6 +111,8 @@ pub enum Event {
 pub struct Session {
     extended: bool,
     channel_id: u32,
+    group_channel_id: u32,
+    channel_open: bool,
     sequence_number: u32,
     target: [u8; 32],
     prev: Option<PrevHash>,
@@ -126,6 +131,8 @@ impl Session {
         Self {
             extended,
             channel_id: 0,
+            group_channel_id: 0,
+            channel_open: false,
             sequence_number: 0,
             target: [0; 32],
             prev: None,
@@ -160,6 +167,10 @@ impl Session {
             log!(Error, TAG, "Failed to parse SetupConnectionSuccess");
             return false;
         };
+        if version != 2 {
+            log!(Error, TAG, "Unexpected SV2 version {version}");
+            return false;
+        }
         if flags & SETUP_SUCCESS_REQUIRES_FIXED_VERSION != 0 {
             log!(
                 Error,
@@ -191,6 +202,10 @@ impl Session {
             log!(Error, TAG, "Failed to parse OpenChannelSuccess");
             return false;
         };
+        if s.request_id != OPEN_REQUEST_ID || s.channel_id == s.group_channel_id {
+            log!(Error, TAG, "Invalid OpenChannelSuccess request or group ID");
+            return false;
+        }
         if self.extended {
             if !EXTRANONCE_SIZE.contains(&s.extranonce_size) {
                 log!(
@@ -215,6 +230,8 @@ impl Session {
             );
         }
         self.channel_id = s.channel_id;
+        self.group_channel_id = s.group_channel_id;
+        self.channel_open = true;
         self.target = s.target;
         let pdiff = self.pool_difficulty();
         log!(
@@ -232,9 +249,17 @@ impl Session {
         true
     }
 
+    /// Group broadcasts are permitted only for messages that support them.
+    fn accepts_channel(&self, id: u32, group_allowed: bool) -> bool {
+        self.channel_open
+            && (id == self.channel_id || (group_allowed && id == self.group_channel_id))
+    }
+
     /// A frame from the main loop.
     pub fn handle(&mut self, msg_type: u8, payload: &[u8]) {
         match msg_type {
+            MSG_SET_GROUP_CHANNEL => self.set_group_channel(payload),
+            MSG_CLOSE_CHANNEL => self.close_channel(payload),
             MSG_NEW_MINING_JOB => self.new_mining_job(payload),
             MSG_NEW_EXTENDED_MINING_JOB => self.new_extended_job(payload),
             MSG_SET_EXTRANONCE_PREFIX => self.set_extranonce_prefix(payload),
@@ -288,6 +313,9 @@ impl Session {
             log!(Error, TAG, "Failed to parse NewMiningJob");
             return;
         };
+        if !self.accepts_channel(j.channel_id, false) {
+            return;
+        }
         log!(
             Info,
             TAG,
@@ -316,10 +344,16 @@ impl Session {
     }
 
     fn new_extended_job(&mut self, payload: &[u8]) {
+        if !self.extended {
+            return; // standard-only connection requested standard jobs
+        }
         let Ok(j) = p::new_extended_mining_job(payload) else {
             log!(Error, TAG, "Failed to parse NewExtendedMiningJob");
             return;
         };
+        if !self.accepts_channel(j.channel_id, true) {
+            return;
+        }
         log!(
             Info,
             TAG,
@@ -372,6 +406,9 @@ impl Session {
             log!(Error, TAG, "Failed to parse SetExtranoncePrefix");
             return;
         };
+        if !self.accepts_channel(channel_id, false) {
+            return;
+        }
         let old = if self.extranonce_prefix.is_empty() {
             "(none)".into()
         } else {
@@ -388,10 +425,13 @@ impl Session {
     }
 
     fn set_new_prev_hash(&mut self, payload: &[u8]) {
-        let Some((_channel_id, job_id, hash, ntime, nbits)) = p::set_new_prev_hash(payload) else {
+        let Some((channel_id, job_id, hash, ntime, nbits)) = p::set_new_prev_hash(payload) else {
             log!(Error, TAG, "Failed to parse SetNewPrevHash");
             return;
         };
+        if !self.accepts_channel(channel_id, true) {
+            return;
+        }
         log!(
             Info,
             TAG,
@@ -455,10 +495,13 @@ impl Session {
     }
 
     fn set_target(&mut self, payload: &[u8]) {
-        let Some((_channel_id, target)) = p::set_target(payload) else {
+        let Some((channel_id, target)) = p::set_target(payload) else {
             log!(Error, TAG, "Failed to parse SetTarget");
             return;
         };
+        if !self.accepts_channel(channel_id, true) {
+            return;
+        }
         self.target = target;
         let pdiff = self.pool_difficulty();
         log!(Info, TAG, "Set pool difficulty: {pdiff}");
@@ -466,9 +509,12 @@ impl Session {
     }
 
     fn submit_success(&mut self, payload: &[u8]) {
-        let Some((_channel_id, mut accepted)) = p::submit_shares_success(payload) else {
+        let Some((channel_id, mut accepted)) = p::submit_shares_success(payload) else {
             return;
         };
+        if !self.accepts_channel(channel_id, false) {
+            return;
+        }
         if accepted > MAX_ACCEPTED_PER_MESSAGE {
             log!(
                 Warn,
@@ -481,7 +527,10 @@ impl Session {
     }
 
     fn submit_error(&mut self, payload: &[u8]) {
-        if let Some((_channel_id, _seq, code)) = p::submit_shares_error(payload) {
+        if let Some((channel_id, _seq, code)) = p::submit_shares_error(payload) {
+            if !self.accepts_channel(channel_id, false) {
+                return;
+            }
             // The C++ code read the code into a 64-byte buffer.
             let code = &code[..code.len().min(63)];
             log!(
@@ -494,8 +543,36 @@ impl Session {
         }
     }
 
-    /// The SubmitShares frame for a share; None if it cannot be built (the
-    /// sequence number advances anyway, as in the C++ code).
+    // SetGroupChannel: group_channel_id, SEQ0_64K[U32] (u16 count).
+    fn set_group_channel(&mut self, payload: &[u8]) {
+        if !self.channel_open || !self.extended || payload.len() < 6 {
+            return;
+        }
+        let group = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        let count = u16::from_le_bytes(payload[4..6].try_into().unwrap()) as usize;
+        if payload.len() != 6 + count * 4 || group == self.channel_id {
+            return;
+        }
+        let own = self.channel_id.to_le_bytes();
+        if payload[6..].chunks_exact(4).any(|c| c == &own[..]) {
+            self.group_channel_id = group;
+        }
+    }
+
+    fn close_channel(&mut self, payload: &[u8]) {
+        if payload.len() < 5 || payload.len() != 5 + payload[4] as usize {
+            return;
+        }
+        let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        if self.accepts_channel(id, true) {
+            self.channel_open = false;
+            self.events.push_back(Event::Invalidate);
+            self.events.push_back(Event::SetupFailed); // existing reconnect path
+        }
+    }
+
+    /// The SubmitShares frame for a share; None if it cannot be built.
+    /// Only valid frames consume a sequence number.
     ///
     /// `job_id` is the decimal job ID string of the bm_job, `extranonce2_hex`
     /// its extranonce2 (empty for standard jobs).
@@ -507,57 +584,38 @@ impl Session {
         nonce: u32,
         version: u32,
     ) -> Option<Vec<u8>> {
-        let seq = self.sequence_number;
-        self.sequence_number = self.sequence_number.wrapping_add(1);
-        let job_id = strtoul32_dec(job_id);
-        if self.extended && !extranonce2_hex.is_empty() {
-            let mut en2 = vec![0u8; extranonce2_hex.len() / 2];
-            crate::util::cutil::hex2bin(extranonce2_hex, &mut en2);
-            // The C++ code built the frame into a 63-byte buffer: at most 32
-            // extranonce bytes fit.
-            if en2.len() > 32 {
+        if !self.channel_open {
+            return None;
+        }
+        let job_id = parse_job_id(job_id)?;
+        let mut en2 = [0u8; 32];
+        let size = self.extranonce_size as usize;
+        if self.extended {
+            if size > en2.len() || size == 0 || extranonce2_hex.len() != size * 2
+                || !extranonce2_hex.iter().all(u8::is_ascii_hexdigit)
+            {
                 return None;
             }
-            Some(p::submit_shares_extended(
-                self.channel_id,
-                seq,
-                job_id,
-                nonce,
-                ntime,
-                version,
-                &en2,
-            ))
-        } else {
-            Some(p::submit_shares_standard(
-                self.channel_id,
-                seq,
-                job_id,
-                nonce,
-                ntime,
-                version,
-            ))
+            crate::util::cutil::hex2bin(extranonce2_hex, &mut en2[..size]);
+        } else if !extranonce2_hex.is_empty() {
+            return None;
         }
+        let seq = self.sequence_number;
+        self.sequence_number = seq.wrapping_add(1);
+        Some(if self.extended {
+            p::submit_shares_extended(self.channel_id, seq, job_id, nonce, ntime, version, &en2[..size])
+        } else {
+            p::submit_shares_standard(self.channel_id, seq, job_id, nonce, ntime, version)
+        })
     }
 }
 
-/// `strtoul(s, NULL, 10)` with a 32-bit `unsigned long` (job IDs are our own
-/// "%lu" strings, so only the plain case matters).
-fn strtoul32_dec(s: &[u8]) -> u32 {
-    let s = crate::util::cutil::until_nul(s);
-    let mut v: u32 = 0;
-    for &c in s.iter().skip_while(|c| c.is_ascii_whitespace()) {
-        if !c.is_ascii_digit() {
-            break;
-        }
-        v = match v
-            .checked_mul(10)
-            .and_then(|v| v.checked_add((c - b'0') as u32))
-        {
-            Some(v) => v,
-            None => return u32::MAX,
-        };
+/// Job IDs are our own decimal u32 strings, never partially parsed.
+fn parse_job_id(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-    v
+    core::str::from_utf8(s).ok()?.parse().ok()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -732,6 +790,15 @@ mod tests {
         assert!(ev.contains(&Event::Invalidate));
     }
 
+    fn open_standard() -> Session {
+        let mut s = Session::new(false);
+        let mut m = open_extended(8, b"");
+        m.drain(40..42); // standard channel omits extranonce_size
+        assert!(s.open_channel_success(MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS, &m));
+        events(&mut s);
+        s
+    }
+
     fn std_job(job_id: u32, min_ntime: Option<u32>) -> Vec<u8> {
         let mut m = Vec::new();
         m.extend(7u32.to_le_bytes());
@@ -750,7 +817,7 @@ mod tests {
 
     #[test]
     fn standard_jobs_clean_only_on_a_new_block() {
-        let mut s = Session::new(false);
+        let mut s = open_standard();
         let jobs = |s: &mut Session| -> Vec<(u32, bool)> {
             events(s)
                 .iter()
@@ -840,7 +907,7 @@ mod tests {
         );
 
         // Standard channel: the prevhash arrives before any job.
-        let mut s = Session::new(false);
+        let mut s = open_standard();
         let jobs = |s: &mut Session| -> Vec<(u32, bool)> {
             events(s)
                 .iter()
@@ -891,6 +958,8 @@ mod tests {
     #[test]
     fn version_rolling_must_be_allowed() {
         let mut s = Session::new(true);
+        assert!(s.open_channel_success(MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, &open_extended(8, b"")));
+        events(&mut s);
         s.handle(MSG_NEW_EXTENDED_MINING_JOB, &ext_job(1, Some(5), false));
         assert_eq!(events(&mut s), [Event::SetupFailed]);
     }
@@ -909,8 +978,12 @@ mod tests {
         assert_eq!(&f[14..18], &12u32.to_le_bytes());
         assert_eq!(&f[30..], &[8, 0, 0, 0, 0, 0, 0, 0, 1]);
         assert!(s.submit(b"1", &[b'0'; 66], 0, 0, 0).is_none());
-        let f = s.submit(b"1", b"", 0, 0, 0).unwrap(); // standard frame, sequence 2
-        assert_eq!((f[2], &f[10..14]), (0x1a, &2u32.to_le_bytes()[..]));
+        assert!(s.submit(b"1", b"", 0, 0, 0).is_none());
+        let f = s.submit(b"1", b"0000000000000000", 0, 0, 0).unwrap();
+        assert_eq!((f[2], &f[10..14]), (0x1b, &1u32.to_le_bytes()[..]));
+        let mut standard = open_standard();
+        let f = standard.submit(b"1", b"", 0, 0, 0).unwrap();
+        assert_eq!((f[2], &f[10..14]), (0x1a, &0u32.to_le_bytes()[..]));
 
         let mut ok = 7u32.to_le_bytes().to_vec();
         ok.extend([0; 4]);
@@ -933,9 +1006,126 @@ mod tests {
 
     #[test]
     fn decimal_job_ids() {
-        assert_eq!(strtoul32_dec(b"4294967295"), u32::MAX);
-        assert_eq!(strtoul32_dec(b"4294967296"), u32::MAX);
-        assert_eq!(strtoul32_dec(b" 42x"), 42);
-        assert_eq!(strtoul32_dec(b""), 0);
+        assert_eq!(parse_job_id(b"4294967295"), Some(u32::MAX));
+        assert_eq!(parse_job_id(b"4294967296"), None);
+        assert_eq!(parse_job_id(b" 42x"), None);
+        assert_eq!(parse_job_id(b""), None);
     }
+
+    fn addressed(mut payload: Vec<u8>, id: u32) -> Vec<u8> {
+        payload[..4].copy_from_slice(&id.to_le_bytes());
+        payload
+    }
+
+    #[test]
+    fn submits_require_channel_type_and_exact_extranonce() {
+        let mut s = Session::new(true);
+        assert!(s.submit(b"1", b"0000000000000000", 0, 0, 0).is_none());
+        assert!(s.open_channel_success(MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, &open_extended(8, b"")));
+        for bad in [&b""[..], b"00000000000000", b"000000000000000", b"000000000000000z", b"000000000000000000"] {
+            assert!(s.submit(b"1", bad, 0, 0, 0).is_none());
+        }
+        assert!(s.submit(b"12x", b"0000000000000000", 0, 0, 0).is_none());
+        let f = s.submit(b"12", b"0123456789ABCDEF", 1, 2, 3).unwrap();
+        assert_eq!(f[2], 0x1b);
+        assert_eq!(&f[10..14], &0u32.to_le_bytes());
+        assert_eq!(&f[30..], &[8, 1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        let mut standard = open_standard();
+        assert!(standard.submit(b"1", b"00", 0, 0, 0).is_none());
+        assert_eq!(standard.submit(b"1", b"", 0, 0, 0).unwrap()[2], 0x1a);
+    }
+
+    #[test]
+    fn unrelated_channel_cannot_change_active_work() {
+        let mut s = Session::new(true);
+        assert!(s.open_channel_success(MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, &open_extended(8, b"a")));
+        events(&mut s);
+        s.handle(MSG_NEW_EXTENDED_MINING_JOB, &addressed(ext_job(8, None, false), 99));
+        s.handle(MSG_SET_NEW_PREV_HASH, &addressed(prev_hash(8, 1000), 99));
+        s.handle(MSG_SET_EXTRANONCE_PREFIX, &addressed(prefix_msg(b"b"), 99));
+        s.handle(MSG_SET_EXTRANONCE_PREFIX, &addressed(prefix_msg(b"c"), 0));
+        let mut target = vec![0xff; 36];
+        target[..4].copy_from_slice(&99u32.to_le_bytes());
+        s.handle(MSG_SET_TARGET, &target);
+        assert!(events(&mut s).is_empty());
+        assert!(s.prev.is_none());
+        assert_eq!(s.extranonce_prefix.as_slice(), b"a");
+        s.handle(MSG_NEW_EXTENDED_MINING_JOB, &ext_job(8, None, true));
+        s.handle(MSG_SET_NEW_PREV_HASH, &prev_hash(8, 1000));
+        assert!(events(&mut s).iter().any(|e| matches!(e, Event::ExtendedJob { job, clean: true, .. } if job.job_id == 8)));
+    }
+
+    #[test]
+    fn group_broadcast_and_reassignment_preserve_routing() {
+        let mut s = Session::new(true);
+        assert!(s.open_channel_success(MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, &open_extended(8, b"")));
+        events(&mut s);
+        let mut group = 42u32.to_le_bytes().to_vec();
+        group.extend(1u16.to_le_bytes());
+        group.extend(7u32.to_le_bytes());
+        s.handle(MSG_SET_GROUP_CHANNEL, &group[..9]); // truncated, no mutation
+        assert_eq!(s.group_channel_id, 0);
+        s.handle(MSG_SET_GROUP_CHANNEL, &group);
+        assert_eq!(s.group_channel_id, 42);
+        s.handle(MSG_NEW_EXTENDED_MINING_JOB, &addressed(ext_job(1, None, true), 42));
+        s.handle(MSG_SET_NEW_PREV_HASH, &addressed(prev_hash(1, 1000), 42));
+        assert!(events(&mut s).iter().any(|e| matches!(e, Event::ExtendedJob { job, .. } if job.job_id == 1)));
+        s.handle(MSG_SET_NEW_PREV_HASH, &addressed(prev_hash(2, 1001), 0));
+        assert!(events(&mut s).is_empty());
+        let mut target = vec![0; 36];
+        target[..4].copy_from_slice(&42u32.to_le_bytes());
+        target[31] = 1;
+        s.handle(MSG_SET_TARGET, &target);
+        assert!(matches!(events(&mut s)[..], [Event::SetTarget(_)]));
+    }
+
+    #[test]
+    fn share_responses_and_close_are_channel_scoped() {
+        let mut s = open_standard();
+        let mut ok = vec![0; 20];
+        ok[..4].copy_from_slice(&99u32.to_le_bytes());
+        ok[8..12].copy_from_slice(&1u32.to_le_bytes());
+        s.handle(MSG_SUBMIT_SHARES_SUCCESS, &ok);
+        let mut err = 99u32.to_le_bytes().to_vec();
+        err.extend([0; 4]); err.push(5); err.extend(b"stale");
+        s.handle(MSG_SUBMIT_SHARES_ERROR, &err);
+        s.handle(MSG_CLOSE_CHANNEL, &[99, 0, 0, 0, 0]);
+        assert!(events(&mut s).is_empty());
+        s.handle(MSG_SUBMIT_SHARES_SUCCESS, &addressed(ok, 7));
+        s.handle(MSG_SUBMIT_SHARES_ERROR, &addressed(err, 7));
+        assert_eq!(events(&mut s), [Event::SharesAccepted(1), Event::ShareRejected(b"stale".to_vec())]);
+        s.handle(MSG_CLOSE_CHANNEL, &[7, 0, 0, 0, 0]);
+        assert_eq!(events(&mut s), [Event::Invalidate, Event::SetupFailed]);
+        assert!(s.submit(b"1", b"", 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn extended_jobs_do_not_enter_standard_channel() {
+        let mut s = open_standard();
+        s.handle(MSG_NEW_EXTENDED_MINING_JOB, &ext_job(1, None, false));
+        assert!(events(&mut s).is_empty());
+        s.handle(MSG_NEW_MINING_JOB, &std_job(1, None));
+        s.handle(MSG_SET_NEW_PREV_HASH, &prev_hash(1, 1000));
+        assert!(events(&mut s).iter().any(|e| matches!(e, Event::StandardJob { job, .. } if job.job_id == 1)));
+    }
+
+
+    #[test]
+    fn handshake_matches_requested_protocol_and_channel() {
+        let mut s = Session::new(true);
+        assert!(!s.setup_success(MSG_SETUP_CONNECTION_SUCCESS, &[3, 0, 0, 0, 0, 0]));
+        assert!(s.setup_success(MSG_SETUP_CONNECTION_SUCCESS, &[2, 0, 0, 0, 0, 0]));
+        let mut bad = open_extended(8, b"");
+        bad[..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!s.open_channel_success(MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, &bad));
+        let mut bad = open_extended(8, b"");
+        let n = bad.len();
+        bad[n-4..].copy_from_slice(&7u32.to_le_bytes());
+        assert!(!s.open_channel_success(MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, &bad));
+        assert!(!s.channel_open);
+        assert!(events(&mut s).is_empty());
+        assert!(s.open_channel_success(MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, &open_extended(8, b"")));
+        assert!(s.channel_open);
+    }
+
 }

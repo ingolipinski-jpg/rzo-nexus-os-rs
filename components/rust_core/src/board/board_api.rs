@@ -18,8 +18,8 @@ pub fn bapi_is_buck_initialized() -> bool {
 pub fn bapi_asic_voltage_millis() -> u16 {
     info().asic_voltage_mv as u16
 }
-pub fn bapi_set_voltage(volts: f32) {
-    b::board_set_voltage(volts);
+pub fn bapi_set_voltage(volts: f32) -> bool {
+    b::board_set_voltage(volts)
 }
 pub fn bapi_asic_frequency() -> u16 {
     info().asic_frequency as u16
@@ -97,6 +97,9 @@ pub fn bapi_set_fan_speed(ch: c_int, fraction: f32) {
 }
 pub fn bapi_fan_rpm(ch: c_int) -> u16 {
     b::board_fan_rpm(ch)
+}
+pub fn bapi_nexus_fan_rotating() -> bool {
+    crate::drivers::emc2302::any_rotating(&mut crate::drivers::i2c::Master)
 }
 
 /// target temperature, P, I, D of channel `ch`

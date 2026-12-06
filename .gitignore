@@ -49,3 +49,11 @@ esp-miner-*.bin
 
 # Python bytecode
 __pycache__/
+
+# Local RZO release packages (never commit signing keys)
+/rzo-release-*/
+
+# RZO public build outputs
+/build-public-check/
+/build-public-check-s3/
+/sdkconfig.public-check-s3

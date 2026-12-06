@@ -10,6 +10,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=host");
+    println!("cargo:rerun-if-env-changed=RZO_OTA_PUBKEY");
+    println!("cargo:rerun-if-env-changed=RZO_WWW_SHA256");
     sdkconfig();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("espidf") {
         idf_bindings();

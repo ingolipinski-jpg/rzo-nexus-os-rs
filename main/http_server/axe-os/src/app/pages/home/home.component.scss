@@ -2511,3 +2511,12 @@ nb-card-header{
   gap: 1rem;
   flex-wrap: wrap;
 }
+
+/* Nexus text wordmark; no dependency on an unavailable logo image. */
+.rzo-dashboard-brand {
+  color: var(--nerdos-logo-color, currentColor);
+  font-weight: 700;
+  font-size: 0.9rem;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}

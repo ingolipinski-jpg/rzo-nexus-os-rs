@@ -3,3 +3,4 @@
 pub mod factory;
 pub mod factory_task;
 pub mod upload;
+pub mod release;

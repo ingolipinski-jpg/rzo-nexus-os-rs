@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::log::log;
 use crate::mining::asic::driver::api as asic;
-use crate::mining::jobs::BmJob;
+use crate::mining::jobs::{BmJob, Job, JOB_TABLES};
 use crate::mining::pause::Task;
 use crate::mining::tasks::TaskResult;
 use crate::mining::tasks::{JobEnv, ResultEnv};
@@ -62,15 +62,17 @@ impl JobEnv for Jobs {
     fn select_asic_diff(&mut self, pool: c_int, pool_diff: u32) -> u32 {
         mgr::pool_mgr_select_asic_diff(pool, pool_diff)
     }
-    fn set_difficulty_mask(&mut self, difficulty: u32) {
-        if let Some(a) = asics() {
-            a.run(|d, u| d.set_difficulty_mask(u, difficulty as i32));
-        }
+    fn set_difficulty_mask(&mut self, difficulty: u32) -> bool {
+        asics().is_some_and(|a| a.run(|d, u| d.set_difficulty_mask(u, difficulty.min(i32::MAX as u32) as i32)))
     }
-    fn send_work(&mut self, extranonce2: u32, job: &BmJob) -> u8 {
-        let Some(a) = asics() else { return 0 };
+    fn send_work(&mut self, extranonce2: u32, job: &Job) -> Option<u8> {
+        let a = asics()?;
         a.run(|d, u| {
-            d.send_work(
+            let id = d.chip().job_to_asic_id(extranonce2 as u8);
+            if !JOB_TABLES[0].store(job.clone(), id) {
+                return None;
+            }
+            let sent = d.send_work_checked(
                 u,
                 extranonce2,
                 job.starting_nonce,
@@ -79,7 +81,11 @@ impl JobEnv for Jobs {
                 &job.merkle_root_be,
                 &job.prev_block_hash_be,
                 job.version,
-            )
+            );
+            if sent.is_none() {
+                JOB_TABLES[0].remove_dispatch(id, job.generation());
+            }
+            sent
         })
     }
     fn slave_active(&mut self, slave: u8) -> bool {
@@ -105,6 +111,13 @@ impl ResultEnv for Results {
     }
     fn process_work(&mut self) -> Option<TaskResult> {
         let r = asics()?.run(|d, u| d.process_work(u))?;
+        if r.is_reg_resp != 0
+            && r.reg == crate::mining::hashrate::REG_PLL0_PARAMETER
+            && board_info().device_model.to_bytes() == b"NexusS1_2"
+        {
+            // Parsed register response, not a measured clock or proof of PLL lock.
+            log!(Info, c"rzo_pll", "response chip={} reg=0x08 raw=0x{:08x}", r.asic_nr, r.data);
+        }
         Some(TaskResult {
             job_id: r.job_id,
             nonce: r.nonce,
@@ -137,7 +150,7 @@ impl ResultEnv for Results {
         nonce: u32,
         version_rolled: u32,
         version: u32,
-    ) {
+    ) -> bool {
         if let Some(m) = crate::pool::manager::get() {
             m.submit_share(
                 (pool & 1) as usize,
@@ -147,12 +160,14 @@ impl ResultEnv for Results {
                 nonce,
                 version_rolled,
                 version,
-            );
+            )
+        } else {
+            false
         }
     }
-    fn check_difficulty(&mut self, pool: c_int, difficulty: f64, nbits: u32) {
+    fn check_difficulty(&mut self, pool: c_int, difficulty: f64, nbits: u32, hash: &[u8; 32]) {
         mgr::pool_mgr_check_best_diff(pool, difficulty, nbits);
-        mgr::pool_mgr_check_found_block(pool, difficulty, nbits);
+        mgr::pool_mgr_check_found_block(pool, difficulty, nbits, hash);
     }
 }
 
@@ -264,8 +279,25 @@ impl crate::services::influx::TaskEnv for Influx {
 
 struct Counters(&'static asic::Handle);
 const HR_TAG: &CStr = c"hashrate_monitor";
+use std::sync::atomic::{AtomicBool, Ordering};
+static HR_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// A failed allocation may be retried; a successful task is never duplicated.
+fn start_monitor_once(started: &AtomicBool, spawn: impl FnOnce() -> bool) -> bool {
+    if started.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return true;
+    }
+    let ok = spawn();
+    if !ok {
+        started.store(false, Ordering::Release);
+    }
+    ok
+}
 
 impl crate::mining::hashrate::Env for Counters {
+    fn counter_diagnostics_enabled(&self) -> bool {
+        board_info().device_model.to_bytes() == b"NexusS1_2"
+    }
     fn suspend_if_shutdown(&mut self) {
         suspend_if_shutdown(HR_TAG);
     }
@@ -276,7 +308,18 @@ impl crate::mining::hashrate::Env for Counters {
         self.0.run(|d, u| d.reset_counter(u, reg));
     }
     fn read_counter(&mut self, reg: u8) {
-        self.0.run(|d, u| d.read_counter(u, reg));
+        self.0.run(|d, u| {
+            if reg == crate::mining::hashrate::REG_PLL0_PARAMETER {
+                let commanded = d.current_frequency();
+                if let Some(pll) = crate::mining::asic::pll_settings(commanded) {
+                    let word = u32::from_be_bytes([pll.data[2], pll.data[3], pll.data[4], pll.data[5]]);
+                    log!(Info, c"rzo_pll", "request reg=0x08 commanded_mhz={} expected_word=0x{:08x} tx_state_known={}", commanded, word, d.frequency_commanded(commanded));
+                } else {
+                    log!(Info, c"rzo_pll", "request reg=0x08 commanded_mhz={} expected_word=unknown", commanded);
+                }
+            }
+            d.read_counter(u, reg);
+        });
     }
 }
 
@@ -304,7 +347,14 @@ impl crate::mining::asic::ramp::Env for Ramp {
         asics().map(|a| a.driver().current_frequency())
     }
     fn step(&mut self, mhz: f32) -> bool {
-        asics().is_some_and(|a| a.run(|d, u| d.send_hash_frequency(u, mhz)))
+        asics().is_some_and(|a| {
+            if a.driver().uses_nexus_stream() {
+                let mut uart = crate::drivers::serial::NexusStartupUart;
+                crate::mining::asic::nexus_startup::send_frequency(a.driver(), &mut uart, mhz)
+            } else {
+                a.run(|d, u| d.send_hash_frequency(u, mhz))
+            }
+        })
     }
     fn sleep_ms(&mut self, ms: u32) {
         std::thread::sleep(Duration::from_millis(ms as u64));
@@ -334,7 +384,11 @@ pub(crate) mod api {
             "ASIC Job Interval: {} ms",
             board_info().job_interval_ms
         );
-        log!(Info, JOBS_TAG, "ASIC Ready!");
+        if asics().is_some() {
+            log!(Info, JOBS_TAG, "ASIC Ready!");
+        } else {
+            log!(Warn, JOBS_TAG, "ASIC initialization not complete; no ASIC work will be dispatched");
+        }
         crate::mining::pause::register(Task::Jobs);
         crate::mining::tasks::JobTask::default().run(&mut Jobs)
     }
@@ -387,15 +441,35 @@ pub(crate) mod api {
             );
             return false;
         };
-        crate::mining::hashrate::api::hashrate_monitor_init(board_info().asic_count);
-        crate::idf::task::spawn_psram(
-            hashrate_task,
-            c"hr_monitor",
-            4096,
-            a as *const asic::Handle as usize,
-            10,
-        );
-        log!(Info, HR_TAG, "started (period=5000ms)");
-        true
+        start_monitor_once(&HR_STARTED, || {
+            crate::mining::hashrate::api::hashrate_monitor_init(board_info().asic_count);
+            let ok = crate::idf::task::spawn_psram(
+                hashrate_task,
+                c"hr_monitor",
+                4096,
+                a as *const asic::Handle as usize,
+                10,
+            );
+            if ok {
+                log!(Info, HR_TAG, "started (period=5000ms)");
+            } else {
+                log!(Error, HR_TAG, "cannot create hashrate monitor task");
+            }
+            ok
+        })
+    }
+}
+
+#[cfg(test)]
+mod monitor_start_tests {
+    use super::*;
+
+    #[test]
+    fn retry_failed_spawn_without_duplicate_monitor() {
+        let started = AtomicBool::new(false);
+        assert!(!start_monitor_once(&started, || false));
+        assert!(!started.load(Ordering::Acquire));
+        assert!(start_monitor_once(&started, || true));
+        assert!(start_monitor_once(&started, || panic!("duplicate monitor")));
     }
 }

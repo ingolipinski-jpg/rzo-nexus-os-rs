@@ -98,6 +98,86 @@ pub(crate) fn identify(req: &mut Request) -> EspErr {
     send_doc(req, v2_identify(&v))
 }
 
+/// Only the Nexus has this additional inventory. Sensor observations come
+/// from existing board/driver reads, not from this HTTP request. The result
+/// has no effect on boot, power control, or mining authorization.
+#[derive(Debug)]
+struct NexusInventory {
+    flash_bytes: Option<u32>,
+    psram_bytes: Option<usize>,
+    expected_asics: i32,
+    detected_asics: i32,
+    asic_initialized: bool,
+    tps546_id_confirmed: Option<bool>,
+    tps546_id_sample_age_ms: Option<i64>,
+    temperatures: [Option<f32>; 2],
+    tach: [crate::drivers::emc2302::Tach; 2],
+    ethernet_detected: bool,
+    ethernet_link: bool,
+    ethernet_ip: bool,
+    wifi_ip: bool,
+}
+
+fn nexus_inventory_json(s: &NexusInventory) -> Obj {
+    use crate::drivers::emc2302::Tach;
+    use crate::http::json::{float, int};
+    let mut d = Obj::new();
+    d.cstr("processor", Some(c"ESP32-S3")) // target, not a chip-ID probe
+        .set("flashBytes", s.flash_bytes.map_or(Json::Null, |v| int(v as i64)))
+        .set("psramBytes", s.psram_bytes.map_or(Json::Null, |v| int(v as i64)))
+        .int("expectedAsics", s.expected_asics as i64)
+        .int("detectedAsics", s.detected_asics as i64)
+        .bool("asicInitialized", s.asic_initialized)
+        .set("tps546IdConfirmed", s.tps546_id_confirmed.map_or(Json::Null, Json::Bool))
+        .set("tps546IdSampleAgeMs", s.tps546_id_sample_age_ms.map_or(Json::Null, int));
+    d.arr("temperatures", s.temperatures.iter().map(|t| t.map_or(Json::Null, float)).collect());
+    d.arr("fans", s.tach.iter().map(|tach| {
+        let mut f = Obj::new();
+        let (state, rpm) = match *tach {
+            Tach::Rotating(n) => (c"rotating", int(n as i64)),
+            Tach::NoPulses => (c"no_tach_pulses", int(0)),
+            Tach::Invalid => (c"invalid_reading", Json::Null),
+            Tach::IoError => (c"unreadable", Json::Null),
+        };
+        f.cstr("status", Some(state)).set("rpm", rpm);
+        f.into()
+    }).collect());
+    d.bool("ethernetDetected", s.ethernet_detected)
+        .bool("ethernetLink", s.ethernet_link)
+        .bool("ethernetHasIp", s.ethernet_ip)
+        .bool("wifiHasIp", s.wifi_ip);
+    d
+}
+
+#[cfg(target_os = "espidf")]
+fn nexus_inventory() -> Option<NexusInventory> {
+    use crate::board::nexus_inventory_cache as cache;
+    use crate::idf::{raw, ESP_OK};
+    crate::board::get()?;
+    let b = board_info();
+    let sample = cache::snapshot();
+    let ethernet_detected = cache::ethernet_detected();
+    let mut flash = 0u32;
+    // SAFETY: null selects the IDF default flash chip; flash is writable.
+    let flash_bytes = (unsafe { raw::esp_flash_get_size(core::ptr::null_mut(), &mut flash) } == ESP_OK && flash != 0).then_some(flash);
+    // SAFETY: ordinary IDF size query, no pointer arguments.
+    let psram = unsafe { raw::esp_psram_get_size() };
+    Some(NexusInventory {
+        flash_bytes, psram_bytes: (psram != 0).then_some(psram),
+        expected_asics: b.asic_count, detected_asics: b.chips_detected,
+        asic_initialized: b.initialized,
+        tps546_id_confirmed: sample.regulator_id,
+        tps546_id_sample_age_ms: sample.regulator_id_age_ms,
+        temperatures: sample.temperatures, tach: sample.tach, ethernet_detected,
+        ethernet_link: crate::drivers::w5500::link_up(),
+        ethernet_ip: crate::drivers::w5500::has_ip(),
+        wifi_ip: crate::net::netmgr::api::netmgr_wifi_has_ip(),
+    })
+}
+
+#[cfg(not(target_os = "espidf"))]
+fn nexus_inventory() -> Option<NexusInventory> { None }
+
 pub(crate) fn system(req: &mut Request) -> EspErr {
     set_json(req);
     let b = board_info();
@@ -122,5 +202,36 @@ pub(crate) fn system(req: &mut Request) -> EspErr {
         free_heap: crate::idf::task::free_heap(CAP_SPIRAM) as u64,
         free_heap_int: crate::idf::task::free_heap(CAP_INTERNAL) as u64,
     };
-    send_doc(req, v2_system(&v))
+    let mut doc = v2_system(&v);
+    if b.device_model.to_bytes() == b"NexusS1_2" {
+        if let (Json::Obj(fields), Some(h)) = (&mut doc, nexus_inventory()) {
+            fields.push((b"hardware".to_vec(), nexus_inventory_json(&h).into()));
+        }
+    }
+    send_doc(req, doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drivers::emc2302::Tach;
+
+    #[test]
+    fn hardware_json_preserves_unknown_and_valid_zero() {
+        let s = NexusInventory {
+            flash_bytes: Some(16 * 1024 * 1024), psram_bytes: None,
+            expected_asics: 2, detected_asics: 0, asic_initialized: false,
+            tps546_id_confirmed: Some(false), tps546_id_sample_age_ms: Some(20), temperatures: [Some(0.0), None],
+            tach: [Tach::NoPulses, Tach::IoError], ethernet_detected: true,
+            ethernet_link: false, ethernet_ip: false, wifi_ip: true,
+        };
+        let j: Json = nexus_inventory_json(&s).into();
+        let text = String::from_utf8(j.serialize()).unwrap();
+        assert!(text.contains("\"psramBytes\":null"));
+        assert!(text.contains("\"tps546IdConfirmed\":false"));
+        assert!(text.contains("\"tps546IdSampleAgeMs\":20"));
+        assert!(text.contains("\"temperatures\":[0,null]"));
+        assert!(text.contains("\"status\":\"no_tach_pulses\",\"rpm\":0"));
+        assert!(text.contains("\"status\":\"unreadable\",\"rpm\":null"));
+    }
 }

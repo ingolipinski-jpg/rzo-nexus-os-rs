@@ -1,3 +1,4 @@
+@let isNexus = (deviceIdentity$ | async)?.deviceModel === 'NexusS1_2';
 <ng-template #loading>
   <h4>{{ 'COMMON.LOADING' | translate }}</h4>
 </ng-template>
@@ -47,7 +48,7 @@
           <nb-card class="nerd-chart-card">
             <nb-card-header class="nerd-chart-header">
               <div class="chart-header-row">
-                <span class="text-hint">{{ 'HOME.HASH_RATE_CHART' | translate }}</span>
+                <span class="text-hint">{{ (isNexus ? 'RZO.HASHRATE_CHART' : 'HOME.HASH_RATE_CHART') | translate }}</span>
 
                 <div class="chart-header-actions">
                   <div class="chart-zoom-controls" *ngIf="!isChartCollapsed">
@@ -280,11 +281,12 @@
               <!-- Nerd*OS logo (single pool) -->
               <div class="nerdos-logo-wrap nerdos-logo-wrap--single" *ngIf="!isDualPool">
                 <div class="nerdos-logo-wrap__inner" [style.--nerdos-logo-color]="nerdOsLogoColor">
-                  <div
+                  <span *ngIf="isNexus" class="rzo-dashboard-brand">RZO Nexus OS</span>
+                  <div *ngIf="!isNexus"
                     class="nerdos-logo"
                     aria-label="01001110 01100101 01110010 01100100 00101010 01001111 01010011"
                   ></div>
-                  <span class="nerdos-logo-tooltip">01001110 01100101 01110010 01100100 00101010 01001111 01010011</span>
+                  <span *ngIf="!isNexus" class="nerdos-logo-tooltip">01001110 01100101 01110010 01100100 00101010 01001111 01010011</span>
                 </div>
               </div>
 
@@ -465,13 +467,13 @@
                     <!-- Measured ASIC voltage bar (keep this in the Power tile) -->
                     <div class="power-bar" role="img"
                          [class.power-bar--max]="isBarMax(info.power.coreVoltageActual, asicCoreVoltageMax(info))"
-                         [attr.aria-label]="('PERFORMANCE.ASIC_VOLTAGE_MEASURED' | translate) + ': ' + (info.power.coreVoltageActual | number: '1.2-2') + ' V'">
+                         [attr.aria-label]="((info.power.inputEstimated ? 'RZO.RAIL_VOLTAGE' : 'PERFORMANCE.ASIC_VOLTAGE_MEASURED') | translate) + ': ' + ((info.power.coreVoltageActual | number: '1.2-2') ?? '—') + ' V'">
                       <div class="power-bar__fill"
                            [style.width.%]="toPct(info.power.coreVoltageActual, 0.9, asicCoreVoltageMax(info))"></div>
-                      <div class="power-bar__label">{{ 'PERFORMANCE.ASIC_VOLTAGE_MEASURED' | translate }}</div>
+                      <div class="power-bar__label">{{ (isNexus ? 'RZO.RAIL_SHORT' : info.power.inputEstimated ? 'RZO.RAIL_VOLTAGE' : 'PERFORMANCE.ASIC_VOLTAGE_MEASURED') | translate }}</div>
                       <div class="power-bar__value"
                            [class.power-bar__value--overmax]="info.power.coreVoltageActual > asicCoreVoltageMax(info)">
-                        {{ info.power.coreVoltageActual | number: '1.2-2' }}<span class="unit">&nbsp;V</span>
+                        {{ (info.power.coreVoltageActual | number: '1.2-2') ?? '—' }}<span class="unit">&nbsp;V</span>
                       </div>
                     </div>
 
@@ -480,12 +482,12 @@
                          [class.power-bar--warn]="isInputCurrentWarn(info.power.currentA, info.power.currentAMin ?? 0, info.power.currentAMax ?? 6)"
                          [class.power-bar--crit]="isInputCurrentCrit(info.power.currentA, info.power.currentAMin ?? 0, info.power.currentAMax ?? 6)"
                          [class.power-bar--max]="isBarMax(info.power.currentA, info.power.currentAMax ?? 6)"
-                         [attr.aria-label]="('PERFORMANCE.INPUT_CURRENT' | translate) + ': ' + (info.power.currentA | number: '1.2-2') + ' A'">
+                         [attr.aria-label]="((info.power.inputEstimated ? 'PERFORMANCE.INPUT_CURRENT_ESTIMATED' : 'PERFORMANCE.INPUT_CURRENT') | translate) + ': ' + ((info.power.currentA | number: '1.2-2') ?? '—') + ' A'">
                       <div class="power-bar__fill"
                            [style.width.%]="toPct(info.power.currentA, info.power.currentAMin ?? 0, info.power.currentAMax ?? 6)">
                       </div>
-                      <div class="power-bar__label">{{ 'PERFORMANCE.INPUT_CURRENT' | translate }}</div>
-                      <div class="power-bar__value">{{ info.power.currentA | number: '1.2-2' }}<span
+                      <div class="power-bar__label">{{ (isNexus ? 'RZO.CURRENT_SHORT' : info.power.inputEstimated ? 'PERFORMANCE.INPUT_CURRENT_ESTIMATED' : 'PERFORMANCE.INPUT_CURRENT') | translate }}</div>
+                      <div class="power-bar__value">{{ (info.power.currentA | number: '1.2-2') ?? '—' }}<span
                         class="unit">&nbsp;A</span></div>
                     </div>
 
@@ -494,12 +496,12 @@
                          [class.power-bar--warn]="isInputVoltageWarn(info.power.voltage, info.power.voltageMin, info.power.voltageMax)"
                          [class.power-bar--crit]="false"
                          [class.power-bar--max]="isBarMax(info.power.voltage, info.power.voltageMax)"
-                         [attr.aria-label]="('PERFORMANCE.INPUT_VOLTAGE' | translate) + ': ' + (info.power.voltage | number: '1.1-1') + ' V'">
+                         [attr.aria-label]="('PERFORMANCE.INPUT_VOLTAGE' | translate) + ': ' + ((info.power.voltage | number: '1.1-1') ?? '—') + ' V'">
                       <div class="power-bar__fill"
                            [style.width.%]="toPct(info.power.voltage, info.power.voltageMin, info.power.voltageMax)">
                       </div>
                       <div class="power-bar__label">{{ 'PERFORMANCE.INPUT_VOLTAGE' | translate }}</div>
-                      <div class="power-bar__value">{{ info.power.voltage | number: '1.1-1' }}<span
+                      <div class="power-bar__value">{{ (info.power.voltage | number: '1.1-1') ?? '—' }}<span
                         class="unit">&nbsp;V</span></div>
                     </div>
 
@@ -507,11 +509,11 @@
 
                   <!-- Efficiency square (spans the height of the 3 bars) -->
                   <div class="power-watt-box" role="img"
-                       [attr.aria-label]="('HOME.EFFICIENCY' | translate) + ': ' + (info.power.watts / (info.performance.hashRate / 1000) | number: '1.2-2') + ' J/Th'">
+                       [attr.aria-label]="((info.power.inputEstimated ? 'HOME.EFFICIENCY_ESTIMATED' : 'HOME.EFFICIENCY') | translate) + ': ' + ((efficiencyValue(info) | number: '1.2-2') ?? '—') + ' J/Th'">
                     <div class="power-watt-box__inner">
-                      <div class="power-watt-box__label-top">{{ 'HOME.EFFICIENCY' | translate }}</div>
+                      <div class="power-watt-box__label-top">{{ (info.power.inputEstimated ? 'HOME.EFFICIENCY_ESTIMATED' : 'HOME.EFFICIENCY') | translate }}</div>
                       <div class="power-watt-box__value">
-                        {{ info.power.watts / (info.performance.hashRate / 1000) | number: '1.2-2' }}<span class="unit">&nbsp;J/Th</span>
+                        {{ (efficiencyValue(info) | number: '1.2-2') ?? '—' }}<span class="unit">&nbsp;J/Th</span>
                       </div>
                     </div>
                   </div>
@@ -521,12 +523,12 @@
                        [class.power-bar--warn]="info.power.max ? isBarWarn(info.power.watts, info.power.min ?? 0, info.power.max) : false"
                        [class.power-bar--crit]="info.power.max ? isBarCrit(info.power.watts, info.power.min ?? 0, info.power.max) : false"
                        [class.power-bar--max]="info.power.max ? isBarMax(info.power.watts, info.power.max) : false"
-                       [attr.aria-label]="('PERFORMANCE.POWER' | translate) + ': ' + (info.power.watts | number: '1.1-1') + ' W'">
+                       [attr.aria-label]="((info.power.inputEstimated ? 'PERFORMANCE.POWER_ESTIMATED' : 'PERFORMANCE.POWER') | translate) + ': ' + ((info.power.watts | number: '1.1-1') ?? '—') + ' W'">
                     <div class="power-bar__fill"
                          [style.width.%]="toPct(info.power.watts, info.power.min ?? 0, info.power.max ?? info.power.watts)">
                     </div>
-                    <div class="power-bar__label">{{ 'PERFORMANCE.POWER' | translate }}</div>
-                    <div class="power-bar__value">{{ info.power.watts | number: '1.1-1' }}<span class="unit">&nbsp;W</span>
+                    <div class="power-bar__label">{{ (isNexus ? 'RZO.POWER_SHORT' : info.power.inputEstimated ? 'PERFORMANCE.POWER_ESTIMATED' : 'PERFORMANCE.POWER') | translate }}</div>
+                    <div class="power-bar__value">{{ (info.power.watts | number: '1.1-1') ?? '—' }}<span class="unit">&nbsp;W</span>
                     </div>
                   </div>
                 </div>
@@ -632,14 +634,14 @@
                          (mouseleave)="hideHoverTooltip('fan-c1')"
                          [attr.aria-label]="getFanAriaLabel(showFanC2 ? 1 : null, info.thermal.fans[0]?.speed ?? 0, info.thermal.fans[0]?.rpm ?? 0)">
                       <div class="power-bar__fill" [style.width.%]="toPct(info.thermal.fans[0]?.speed ?? 0, 0, 100)"></div>
-                      <div class="power-bar__label">{{ 'HOME.FAN_ASICS_LABEL' | translate }}</div>
+                      <div class="power-bar__label">{{ (isNexus ? 'RZO.FAN_MAIN' : 'HOME.FAN_ASICS_LABEL') | translate }}</div>
                       <span class="power-bar-tooltip"
                             *ngIf="fanC1LowRpm"
                             [class.power-bar-tooltip--active]="activeHoverTooltipId === 'fan-c1'"
                             [style.left.px]="hoverTooltipX"
                             [style.top.px]="hoverTooltipY"
                             aria-hidden="true">
-                        <span>{{ 'HOME.FAN_LOW_RPM_HINT' | translate }}</span>
+                        <span>{{ (isNexus ? 'RZO.TACH_UNCONFIRMED' : 'HOME.FAN_LOW_RPM_HINT') | translate }}</span>
                       </span>
                       <div class="power-bar__value power-bar__value--inline">
                         <span class="fan-inline">
@@ -662,18 +664,18 @@
                          (mouseleave)="hideHoverTooltip('fan-c2')"
                          [attr.aria-label]="getFanAriaLabel(2, info.thermal.fans[1]?.speed ?? 0, info.thermal.fans[1]?.rpm ?? 0)">
                       <div class="power-bar__fill" [style.width.%]="toPct(info.thermal.fans[1]?.speed ?? 0, 0, 100)"></div>
-                      <div class="power-bar__label">{{ 'HOME.FAN_VR_LABEL' | translate }}</div>
+                      <div class="power-bar__label">{{ (isNexus ? 'RZO.FAN_OPTIONAL' : 'HOME.FAN_VR_LABEL') | translate }}</div>
                       <span class="power-bar-tooltip"
                             *ngIf="fanC2LowRpm"
                             [class.power-bar-tooltip--active]="activeHoverTooltipId === 'fan-c2'"
                             [style.left.px]="hoverTooltipX"
                             [style.top.px]="hoverTooltipY"
                             aria-hidden="true">
-                        <span>{{ 'HOME.FAN_LOW_RPM_HINT' | translate }}</span>
+                        <span>{{ (isNexus ? 'RZO.TACH_UNCONFIRMED' : 'HOME.FAN_LOW_RPM_HINT') | translate }}</span>
                       </span>
                       <div class="power-bar__value power-bar__value--inline">
                         <span class="fan-inline">
-                          <ng-container *ngIf="shouldShowFanRpm(info.thermal.fans[1]?.speed ?? 0, info.thermal.fans[1]?.rpm ?? 0)">
+                          <ng-container *ngIf="isNexus || shouldShowFanRpm(info.thermal.fans[1]?.speed ?? 0, info.thermal.fans[1]?.rpm ?? 0)">
                             <span class="power-bar__subvalue">{{ (info.thermal.fans[1]?.rpm ?? 0) | number: '1.0-0' }}<span class="unit">&nbsp;RPM</span></span>
                             <span class="power-bar__sep">/</span>
                           </ng-container>
@@ -709,11 +711,12 @@
           <div class="nerdos-logo-row nerdos-logo-row--dual" *ngIf="isDualPool">
             <div class="nerdos-logo-wrap nerdos-logo-wrap--dual">
               <div class="nerdos-logo-wrap__inner" [style.--nerdos-logo-color]="nerdOsLogoColor">
-                <div
+                <span *ngIf="isNexus" class="rzo-dashboard-brand">RZO Nexus OS</span>
+                <div *ngIf="!isNexus"
                   class="nerdos-logo"
                   aria-label="01001110 01100101 01110010 01100100 00101010 01001111 01010011"
                 ></div>
-                <span class="nerdos-logo-tooltip">01001110 01100101 01110010 01100100 00101010 01001111 01010011</span>
+                <span *ngIf="!isNexus" class="nerdos-logo-tooltip">01001110 01100101 01110010 01100100 00101010 01001111 01010011</span>
               </div>
             </div>
           </div>

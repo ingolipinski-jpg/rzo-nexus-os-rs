@@ -23,6 +23,12 @@ struct Fake {
     resume_ok: bool,
     mining_state: Option<MiningState>,
     ramping: bool,
+    nexus: bool,
+    voltage_fail: bool,
+    frequency_fail: bool,
+    frequency_request_fail: bool,
+    commanded_frequency: Option<f32>,
+    fan_missing: bool,
 }
 
 impl Fake {
@@ -56,15 +62,23 @@ impl Env for Fake {
     fn set_voltage(&mut self, volts: f32) {
         self.rec(format!("voltage {volts}"));
     }
+    fn set_voltage_checked(&mut self, volts: f32) -> bool {
+        self.set_voltage(volts);
+        !self.voltage_fail
+    }
     fn asic_frequency(&mut self) -> u16 {
         self.mhz
     }
     fn set_asic_frequency(&mut self, mhz: f32) -> bool {
         self.rec(format!("frequency {mhz}"));
-        true
+        !self.frequency_request_fail
     }
     fn frequency_ramping(&mut self) -> bool {
         self.ramping
+    }
+    fn frequency_command_failed(&mut self) -> bool { self.frequency_fail }
+    fn frequency_commanded(&mut self, mhz: f32) -> bool {
+        self.commanded_frequency == Some(mhz)
     }
     fn vr_frequency(&mut self) -> u32 {
         self.vr_hz
@@ -102,11 +116,17 @@ impl Env for Fake {
     fn temperature(&mut self, i: c_int) -> f32 {
         self.sensors[i as usize]
     }
+    fn nexus_temperature_sensors(&self) -> bool { self.nexus }
+    fn nexus_fan_rotating(&mut self) -> bool { !self.fan_missing }
     fn fan_update(&mut self, chip: f32, vr: f32, idle: bool) {
         self.rec(format!(
             "fan {chip} {vr}{}",
             if idle { " idle" } else { "" }
         ));
+    }
+    fn fan_update_with_floor(&mut self, chip: f32, vr: f32, idle: bool, floor: u16) {
+        self.fan_update(chip, vr, idle);
+        self.rec(format!("cooling floor {floor}"));
     }
     fn fan_get(&mut self, ch: c_int, what: c_int) -> u16 {
         match what {
@@ -486,4 +506,234 @@ fn fans_idle_only_while_the_chain_is_off() {
         fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"),
         "shutdown"
     );
+}
+
+#[test]
+fn nexus_temperature_failure_uses_normal_power_off() {
+    let task = PowerTask::new(false);
+    let mut f = Fake { nexus: true, initialized: true, buck: true,
+        sensors: vec![f32::NAN], ..Default::default() };
+    f.power = [12.0, 10.0, 120.0, 105.0, 2.35, 45.0, 50.0, 45.0];
+    task.cycle(&mut f);
+    assert!(f.log.iter().any(|v| v == "fan NaN NaN"));
+    assert!(f.log.iter().any(|v| v == "error 7 00000001"));
+    assert!(f.log.iter().any(|v| v == "voltage 0"));
+    assert!(task.get(3).is_nan());
+    assert_eq!(task.get(4), 50.0);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(f.log.iter().any(|v| v == "board pause"));
+    // Fix the sensor and resume through the existing user-facing path.
+    f.sensors[0] = 45.0;
+    f.mv = 2350;
+    f.mhz = 800;
+    f.resume_ok = true;
+    f.parked = true;
+    f.now = PAUSE_MIN_US;
+    f.request = Some(Request::Resume);
+    f.log.clear();
+    task.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Running));
+    assert!(f.log.iter().any(|v| v == "gate open"));
+    assert!(!f.log.iter().any(|v| v.starts_with("error 7")));
+}
+
+#[test]
+fn nexus_zero_temperature_and_valid_sensor_do_not_stop_mining() {
+    let task = PowerTask::new(false);
+    let mut f = Fake { nexus: true, initialized: true, buck: true,
+        mv: 2350, mhz: 800, sensors: vec![0.0], ..Default::default() };
+    f.power = [12.0, 10.0, 120.0, 105.0, 2.35, 45.0, 25.0, 30.0];
+    task.cycle(&mut f);
+    assert!(f.log.iter().any(|v| v == "fan 0 25"));
+    assert!(!f.log.iter().any(|v| v.starts_with("error 7") || v == "voltage 0"));
+}
+
+fn nexus_running() -> Fake {
+    Fake { nexus: true, initialized: true, buck: true, mv: 2350, mhz: 800,
+        sensors: vec![55.0], power: [12.0, 10.0, 120.0, 105.0, 2.35, 45.0, 50.0, 45.0],
+        ..Default::default() }
+}
+
+#[test]
+fn nexus_cooling_floor_uses_external_and_internal_temperatures() {
+    assert_eq!(nexus_cooling_floor(30.0, 30.0, Some(40.0), true), 50);
+    assert!(nexus_cooling_floor(55.0, 55.0, Some(81.0), true) >= 80);
+    assert_eq!(nexus_cooling_floor(62.8, 65.9, Some(93.0), true), 100);
+    assert_eq!(nexus_cooling_floor(70.0, 50.0, Some(45.0), true), 100);
+    assert_eq!(nexus_cooling_floor(30.0, 30.0, None, false), 0);
+    assert_eq!(nexus_cooling_floor(30.0, 30.0, None, true), 100);
+    assert!(nexus_cooling_floor(65.0, 50.0, None, false) >= 83);
+    assert_eq!(nexus_cooling_floor(35.0, 35.0, Some(f32::NAN), true), 100);
+}
+
+#[test]
+fn nexus_cycle_uses_internal_temperature_without_faking_external_sensor() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.power[7] = 93.0;
+    t.cycle(&mut f);
+    assert!(f.log.contains(&"fan 55 50".into()));
+    assert!(f.log.contains(&"cooling floor 100".into()));
+    assert_eq!(t.get(4), 50.0);
+    assert_eq!(t.get(5), 93.0);
+    assert!(!f.log.contains(&"board pause".into()));
+}
+
+#[test]
+fn nexus_regulator_fault_pauses_before_settings_and_cannot_reenergize() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.fault = (ERROR_PSU_FAULT, 0x40);
+    t.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(f.log.contains(&"board pause".into()));
+    assert!(!f.log.contains(&"voltage 2.35".into()));
+    f.mv = 2400; f.fault = (0, 0); f.log.clear();
+    t.cycle(&mut f);
+    assert!(!f.log.iter().any(|v| v.starts_with("voltage ") && v != "voltage 0"));
+}
+
+#[test]
+fn nexus_invalid_measurements_are_not_influx_zeroes() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.power[4] = f32::NAN;
+    t.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(!f.log.iter().any(|s| s.starts_with("influx pwr")));
+    assert!(f.log.contains(&"error 5 00000000".into()));
+}
+
+#[test]
+fn nexus_overheat_uses_normal_pause_even_if_user_threshold_disabled() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.sensors[0] = 80.0;
+    t.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(f.log.contains(&"board pause".into()));
+    assert!(!f.log.contains(&"voltage 2.35".into()));
+}
+
+#[test]
+fn nexus_failed_voltage_change_does_not_ramp_frequency() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.voltage_fail = true;
+    t.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(!f.log.iter().any(|s| s.starts_with("frequency ")));
+}
+
+#[test]
+fn nexus_voltage_reduction_requires_completed_target_command() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    t.cycle(&mut f);
+    f.take();
+    f.commanded_frequency = Some(800.0);
+    f.mv = 2300;
+    f.mhz = 700;
+    t.cycle(&mut f);
+    assert!(f.take().contains(&"frequency 700".into()));
+    // A false ramping flag is not sufficient evidence of a finished ramp.
+    t.cycle(&mut f);
+    assert!(!f.take().iter().any(|s| s.starts_with("voltage ")));
+    f.commanded_frequency = Some(700.0);
+    t.cycle(&mut f);
+    assert!(f.take().contains(&"voltage 2.3".into()));
+}
+
+#[test]
+fn nexus_failed_frequency_command_uses_normal_pause_without_reducing_to_target_voltage() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    t.cycle(&mut f);
+    f.take();
+    f.mv = 2300;
+    f.frequency_fail = true;
+    t.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(f.log.contains(&"error 9 00000000".into()));
+    assert!(f.log.contains(&"board pause".into()));
+    assert!(!f.log.contains(&"voltage 2.3".into()));
+}
+
+#[test]
+fn nexus_rejected_frequency_request_pauses() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.frequency_request_fail = true;
+    t.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(f.log.contains(&"error 9 00000000".into()));
+}
+
+#[test]
+fn nexus_preflight_temperature_and_rail_boundaries() {
+    assert!(nexus_start_temperatures_ok(55.0, 60.0));
+    assert!(!nexus_start_temperatures_ok(f32::NAN, 60.0));
+    assert!(!nexus_start_temperatures_ok(80.0, 60.0));
+    assert!(!nexus_start_temperatures_ok(55.0, 105.0));
+    assert!(nexus_rail_matches(2.35, 2.34));
+    assert!(!nexus_rail_matches(2.35, 0.0));
+    assert!(!nexus_rail_matches(2.35, f32::NAN));
+    assert!(!nexus_rail_matches(2.35, 2.55));
+    assert!(!nexus_rail_matches(2.6, 2.65));
+}
+
+#[test]
+fn nexus_no_tach_forces_full_cooling_then_pauses_and_recovers() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.fan_missing = true;
+    for _ in 0..2 {
+        t.cycle(&mut f);
+        assert!(f.log.contains(&"fan NaN NaN".into()));
+        assert!(f.initialized);
+        f.log.clear();
+    }
+    f.fan_missing = false;
+    t.cycle(&mut f);
+    assert!(f.initialized);
+    f.fan_missing = true;
+    for _ in 0..3 { t.cycle(&mut f); }
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert!(f.log.contains(&"error 8 00000000".into()));
+}
+
+#[test]
+fn nexus_failed_boot_uses_existing_resume_path() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    f.initialized = false;
+    f.buck = false;
+    f.parked = true;
+    f.now = 1_000_000;
+    t.record_failed_nexus_start(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    assert_eq!(f.take(), ["gate closed"]);
+    f.request = Some(Request::Resume);
+    f.now += PAUSE_MIN_US - 1;
+    t.cycle(&mut f);
+    assert!(!f.take().contains(&"board resume".to_string()));
+    f.now += 1;
+    t.cycle(&mut f);
+    assert!(f.take().contains(&"board resume".to_string()));
+    assert_eq!(f.mining_state, Some(MiningState::Paused));
+    f.resume_ok = true;
+    f.request = Some(Request::Resume);
+    f.now += PAUSE_MIN_US;
+    t.cycle(&mut f);
+    assert_eq!(f.mining_state, Some(MiningState::Running));
+    assert!(f.take().contains(&"gate open".to_string()));
+}
+
+#[test]
+fn nexus_successful_boot_does_not_enter_recovery() {
+    let t = PowerTask::new(false);
+    let mut f = nexus_running();
+    t.record_failed_nexus_start(&mut f);
+    assert!(f.take().is_empty());
+    assert_eq!(f.mining_state, None);
 }
