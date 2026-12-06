@@ -117,6 +117,21 @@ a {
     width: 100%;
   }
 
+  .github-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.85rem;
+    font-weight: normal;
+    text-decoration: none;
+    opacity: 0.8;
+
+    &:hover {
+      opacity: 1;
+      text-decoration: underline;
+    }
+  }
+
   .version-info {
     .version-row {
       display: flex;

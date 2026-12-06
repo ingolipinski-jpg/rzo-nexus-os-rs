@@ -28,6 +28,10 @@ Web-UI: {{ currentWebVersion }}<br/>
     <nb-card-header>
       <div class="version-header">
         <span>{{ 'UPDATE.RELEASE_AND_UPDATE' | translate }}</span>
+        <!-- the releases on GitHub (notes, assets) -->
+        <a class="github-link" href="https://github.com/shufps/nerd-os-rs/releases" target="_blank" rel="noopener">
+          <nb-icon icon="github-outline" pack="eva"></nb-icon>GitHub
+        </a>
         <nb-badge [status]="getStatusBadgeColor()" [text]="getStatusTranslationKey() | translate" position="top right">
         </nb-badge>
       </div>
