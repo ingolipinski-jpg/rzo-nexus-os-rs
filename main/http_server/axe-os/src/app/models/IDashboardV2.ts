@@ -117,6 +117,7 @@ export interface IDashboardV2LastBlock {
     time: number;        // Unix seconds, 0 without a synced clock
     pool: string | null;
     difficulty: number;
+    seen?: boolean;      // the banner was closed (in any browser) or a key pressed on the display
 }
 
 export interface IDashboardV2 {

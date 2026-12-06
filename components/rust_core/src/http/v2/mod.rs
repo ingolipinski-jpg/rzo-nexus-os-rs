@@ -17,6 +17,7 @@ use crate::idf::httpd::HandlerFn;
 pub fn handler(h: Handler) -> Option<HandlerFn> {
     Some(match h {
         Handler::V2Dashboard => dashboard::get,
+        Handler::LastBlockSeen => dashboard::last_block_seen,
         Handler::V2SettingsGet => settings::get,
         Handler::V2SettingsPatch => settings::patch,
         Handler::V2Identify => system::identify,

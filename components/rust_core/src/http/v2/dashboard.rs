@@ -43,6 +43,8 @@ pub struct LastBlock {
     pub time: u32,
     pub pool: Option<CString>,
     pub difficulty: u64,
+    /// the banner was closed (in any browser) or a key pressed on the display
+    pub seen: bool,
 }
 
 /// `dashboard_t`: the values of `GET /api/v2/dashboard`.
@@ -244,7 +246,8 @@ pub fn dashboard(s: &Dashboard) -> Json {
             lb.uint("height", b.height as u64)
                 .uint("time", b.time as u64)
                 .set("pool", cstr(b.pool.as_deref()))
-                .uint("difficulty", b.difficulty);
+                .uint("difficulty", b.difficulty)
+                .bool("seen", b.seen);
             d.obj("lastBlock", lb);
         }
         None => {
@@ -378,7 +381,7 @@ pub(crate) fn get(req: &mut Request) -> EspErr {
 fn last_block() -> Option<LastBlock> {
     use crate::config;
     use crate::pool::manager::{
-        LAST_BLOCK_DIFF, LAST_BLOCK_HEIGHT, LAST_BLOCK_POOL, LAST_BLOCK_TIME,
+        LAST_BLOCK_DIFF, LAST_BLOCK_HEIGHT, LAST_BLOCK_POOL, LAST_BLOCK_SEEN, LAST_BLOCK_TIME,
     };
     let difficulty = config::get_u64(LAST_BLOCK_DIFF, 0);
     if difficulty == 0 {
@@ -391,5 +394,17 @@ fn last_block() -> Option<LastBlock> {
         time: config::get_u64(LAST_BLOCK_TIME, 0) as u32,
         pool,
         difficulty,
+        seen: config::get_u64(LAST_BLOCK_SEEN, 0) != 0,
     })
+}
+
+/// `POST /api/v2/dashboard/last-block/seen`: the last found block was seen:
+/// the banner closes in every browser and the display's image closes.
+pub(crate) fn last_block_seen(req: &mut Request) -> EspErr {
+    crate::pool::manager::mark_last_block_seen();
+    crate::display::hide_found_block();
+    set_json(req);
+    let mut d = Obj::new();
+    d.bool("ok", true);
+    send_doc(req, d.into())
 }

@@ -288,6 +288,11 @@ export class SystemService {
     return this.httpClient.post(`${uri}/api/system/reset-stats${query}`, null, { headers, responseType: 'text' });
   }
 
+  /** The last found block was seen: its banner closes in every browser and on the display. */
+  public markBlockSeen(uri: string = '') {
+    return this.httpClient.post<{ ok: boolean }>(`${uri}/api/v2/dashboard/last-block/seen`, null);
+  }
+
   /** Mining pause/resume (no OTP, as restart/shutdown); 409 if refused. */
   public pauseMining(uri: string = '') {
     return this.httpClient.post<{ ok: boolean; miningState: string }>(`${uri}/api/system/pause`, null);

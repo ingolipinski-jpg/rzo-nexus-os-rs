@@ -503,6 +503,8 @@ impl Driver {
         if short && self.found_block {
             self.ui.hide_image(&self.l);
             self.found_block = false;
+            // seen: the web UI's banner closes too
+            crate::pool::manager::mark_last_block_seen();
             clear(self);
             return (false, false, false, false);
         }
@@ -939,6 +941,16 @@ pub mod api {
             if d.show_found_block {
                 d.ui.show_found_block(&d.l);
                 d.found_block = true;
+            }
+        })
+    }
+
+    /// Closes the found-block image (the block was seen in the web UI).
+    pub fn hide_found_block() {
+        with(|d| {
+            if d.found_block {
+                d.ui.hide_image(&d.l);
+                d.found_block = false;
             }
         })
     }

@@ -78,6 +78,7 @@ mod host {
     pub fn set_can_icon() {}
     pub fn mining_screen() {}
     pub fn show_found_block() {}
+    pub fn hide_found_block() {}
     pub fn show_error(_: &CStr, _: u32) {}
     pub fn show_paused() {}
     pub fn hide_error() {}

@@ -219,6 +219,14 @@ The `history` object is only present when `ts` query parameter is provided. It c
 
 `stratum.pools[]` always contains both pool configs in config order: index 0 = primary, index 1 = fallback (failover mode) or secondary (dual pool mode). `active` marks the pool that is currently mining — in failover mode exactly one entry is active (also reflected by `usingFallback`), in dual pool mode both are. In failover mode the session stats (`accepted`, `rejected`, `bestDiff`, `poolDifficulty`, `networkDifficulty`) are shared between both pools and reported on the active entry only.
 
+`lastBlock` is the last found block (`null` if none): `height` (0 if the coinbase was not decoded), `time` (Unix seconds, 0 without a synced clock), `pool`, `difficulty` and `seen`. `seen` becomes `true` when the block's banner was closed in any browser (see below) or a key was pressed on the display's found-block image; a new block sets it back to `false`.
+
+#### `POST /api/v2/dashboard/last-block/seen`
+
+Marks the last found block as seen: the banner closes in every browser and the display closes its found-block image. No OTP (like pause/resume).
+
+**Response**: `{"ok": true}`
+
 ---
 
 ### Settings

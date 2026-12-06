@@ -424,6 +424,7 @@ fn dashboard() {
                 time: 1_795_533_386,
                 pool: Some(CString::new("solo.ckpool.org").unwrap()),
                 difficulty: 145_000_000_000_000,
+                seen: false,
             }),
         };
         let mut d = d;

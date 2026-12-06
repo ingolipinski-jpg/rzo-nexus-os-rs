@@ -119,7 +119,6 @@ export class HomeComponent implements AfterViewChecked, OnInit, OnDestroy {
     delay: ((i * 7) % 18) / 10,
     color: ['#f7931a', '#ffd166', '#ef476f', '#06d6a0', '#118ab2', '#ffffff'][i % 6],
   }));
-  private static readonly BLOCK_SEEN_KEY = '__nerdBlockSeen';
   private static readonly TITLE_MARK = '🎉 ';
   @ViewChild('myChart') ctx!: ElementRef<HTMLCanvasElement>;
 
@@ -1189,11 +1188,11 @@ ngOnInit() {
     })();
 }
 
-  /** Shows a found block until it is dismissed (per browser), with a mark in the tab title. */
+  /** Shows a found block until it was seen (the banner closed in any browser, or a key
+   *  pressed on the display), with a mark in the tab title. */
   private updateFoundBlock(info: IDashboardV2): void {
     const b = info.lastBlock;
-    const seen = this.localStorageGet(HomeComponent.BLOCK_SEEN_KEY);
-    this.unseenBlock = b && HomeComponent.blockId(b) !== seen ? b : null;
+    this.unseenBlock = b && !b.seen ? b : null;
     this.setTitleMark(!!this.unseenBlock);
   }
 
@@ -1227,11 +1226,10 @@ ngOnInit() {
   }
 
   public dismissBlock(): void {
-    if (this.unseenBlock) {
-      this.localStorageSet(HomeComponent.BLOCK_SEEN_KEY, HomeComponent.blockId(this.unseenBlock));
-    }
     this.unseenBlock = null;
     this.setTitleMark(false);
+    // for every browser and the display
+    this.systemService.markBlockSeen().subscribe({ error: () => {} });
   }
 
   /** The block on mempool.space (null without a height). */
@@ -1239,9 +1237,6 @@ ngOnInit() {
     return b.height > 0 ? `https://mempool.space/block/${b.height}` : null;
   }
 
-  private static blockId(b: IDashboardV2LastBlock): string {
-    return `${b.height}:${b.time}:${b.difficulty}`;
-  }
 
   private setTitleMark(on: boolean): void {
     const mark = HomeComponent.TITLE_MARK;

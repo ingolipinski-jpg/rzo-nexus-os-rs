@@ -68,6 +68,7 @@ pub enum Handler {
     ProfileApply,
     MiningPause,
     MiningResume,
+    LastBlockSeen,
     /// GET /api/debug/screen (development)
     #[cfg(feature = "screenshot")]
     Screenshot,
@@ -155,7 +156,7 @@ const PREFLIGHT: u16 = CLOSE | NET | CORS;
 pub const MAX_HANDLERS: u16 = 60;
 
 /// The routes in registration order.
-pub static ROUTES: [Route; 54] = [
+pub static ROUTES: [Route; 56] = [
     r(c"/recovery", Get, H::Recovery, CLOSE | NET | CTX),
     r(c"/api/system/info", Get, H::SystemInfo, API),
     r(c"/api/system/asic", Get, H::SystemAsic, API),
@@ -226,6 +227,18 @@ pub static ROUTES: [Route; 54] = [
     r(c"/api/v2/profiles/apply", Post, H::ProfileApply, API),
     r(c"/api/v2/profiles/apply", Options, H::Options, PREFLIGHT),
     // no OTP on purpose (home automation)
+    r(
+        c"/api/v2/dashboard/last-block/seen",
+        Post,
+        H::LastBlockSeen,
+        API,
+    ),
+    r(
+        c"/api/v2/dashboard/last-block/seen",
+        Options,
+        H::Options,
+        PREFLIGHT,
+    ),
     r(c"/api/system/pause", Post, H::MiningPause, API),
     r(c"/api/system/pause", Options, H::Options, PREFLIGHT),
     r(c"/api/system/resume", Post, H::MiningResume, API),
@@ -286,6 +299,7 @@ mod tests {
                     | H::ProfileApply
                     | H::MiningPause
                     | H::MiningResume
+                    | H::LastBlockSeen
                     | H::ResetStats
                     | H::OtpCreate
                     | H::OtpSession

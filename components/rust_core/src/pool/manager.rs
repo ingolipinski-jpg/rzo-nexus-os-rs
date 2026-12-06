@@ -194,6 +194,15 @@ pub const LAST_BLOCK_HEIGHT: &[u8] = b"lastblk_height";
 pub const LAST_BLOCK_TIME: &[u8] = b"lastblk_time";
 pub const LAST_BLOCK_POOL: &[u8] = b"lastblk_pool";
 pub const LAST_BLOCK_DIFF: &[u8] = b"lastblk_diff";
+/// 1 once the last block was seen (the web UI's banner closed, or a key
+/// pressed on the display); a new block sets it back to 0
+pub const LAST_BLOCK_SEEN: &[u8] = b"lastblk_seen";
+
+/// The last found block was seen: no banner in any browser any more.
+pub fn mark_last_block_seen() {
+    config::set(LAST_BLOCK_SEEN, Json::Num(Num::U(1)));
+    crate::config::nvs::request_flush();
+}
 
 /// Two network difficulties from the same `nbits` (computed the same way).
 fn same_difficulty(a: f64, b: f64) -> bool {
@@ -1731,6 +1740,7 @@ impl Manager {
         config::set(LAST_BLOCK_HEIGHT, Json::Num(Num::U(height as u64)));
         config::set(LAST_BLOCK_TIME, Json::Num(Num::U(time as u64)));
         config::set(LAST_BLOCK_POOL, Json::Str(host.to_bytes().to_vec()));
+        config::set(LAST_BLOCK_SEEN, Json::Num(Num::U(0)));
         // set last: a block is shown only with a difficulty
         set_u64(LAST_BLOCK_DIFF, diff as u64);
     }
