@@ -266,19 +266,28 @@ impl Coinbase {
 /// The merkle branches of the coinbase (position 0) over `txids`, in the
 /// order `mining.notify` gives them.
 pub fn merkle_branches(txids: &[[u8; 32]]) -> Vec<[u8; 32]> {
-    let mut branches = Vec::new();
-    // the coinbase's slot is None, the rest are the hashes of a level
-    let mut level: Vec<[u8; 32]> = txids.to_vec();
+    merkle_branches_owned(txids.to_vec())
+}
+
+/// RZO AP20: reuse the txid buffer for every level. The coinbase slot is
+/// implicit; keep its sibling before overwriting the level. Bitcoin's
+/// odd-leaf duplication and internal hash byte order are unchanged.
+fn merkle_branches_owned(mut level: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let depth = usize::BITS - level.len().leading_zeros();
+    let mut branches = Vec::with_capacity(depth as usize);
     while !level.is_empty() {
         branches.push(level[0]);
-        // pair the rest after the sibling; an odd count repeats the last
-        let rest = &level[1..];
-        let mut next = Vec::with_capacity(rest.len().div_ceil(2));
-        for pair in rest.chunks(2) {
-            let b = if pair.len() == 2 { pair[1] } else { pair[0] };
-            next.push(sha256d(&[pair[0], b].concat()));
+        let parents = (level.len() - 1).div_ceil(2);
+        for i in 0..parents {
+            let a = 1 + 2 * i;
+            let b = (a + 1).min(level.len() - 1);
+            let mut pair = [0u8; 64];
+            pair[..32].copy_from_slice(&level[a]);
+            pair[32..].copy_from_slice(&level[b]);
+            // i < a: earlier writes cannot overwrite unread children.
+            level[i] = sha256d(&pair);
         }
-        level = next;
+        level.truncate(parents);
     }
     branches
 }
@@ -393,15 +402,23 @@ impl Work {
         extranonce1: &[u8],
         extranonce2_len: usize,
     ) -> Result<Self, Error> {
+        let coinbase_started = std::time::Instant::now();
         let coinbase = Coinbase::new(
             &template,
             payout_script,
             tag,
             extranonce1.len() + extranonce2_len,
         )?;
+        let coinbase_us = coinbase_started.elapsed().as_micros() as u64;
+        let merkle_started = std::time::Instant::now();
         let txids: Vec<[u8; 32]> = template.transactions.iter().map(|t| t.txid).collect();
+        let branches = merkle_branches_owned(txids);
+        let merkle_us = merkle_started.elapsed().as_micros() as u64;
+        crate::log::log!(Info, c"rzo_gbt_merkle",
+            "height={} txs={} branches={} coinbase_us={} merkle_us={}",
+            template.height, template.transactions.len(), branches.len(), coinbase_us, merkle_us);
         Ok(Self {
-            branches: merkle_branches(&txids),
+            branches,
             template,
             coinbase,
             extranonce1: extranonce1.to_vec(),
@@ -495,6 +512,34 @@ mod tests {
                 .iter()
                 .fold(coinbase, |r, b| sha256d(&[r, *b].concat()));
             assert_eq!(folded, level[0], "{n} transactions");
+        }
+    }
+
+    #[test]
+    fn rzo_merkle_matches_full_tree_at_mainnet_scale() {
+        let coinbase = sha256d(b"rzo-merkle-test-coinbase");
+        for n in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 1023, 1024, 1025, 6194, 8192] {
+            let txids: Vec<[u8; 32]> = (0..n)
+                .map(|i| sha256d(&(i as u64).to_le_bytes()))
+                .collect();
+            let branches = merkle_branches_owned(txids.clone());
+            assert_eq!(branches, merkle_branches(&txids));
+            let folded = branches.iter().fold(coinbase, |root, branch| {
+                let mut pair = [0u8; 64];
+                pair[..32].copy_from_slice(&root);
+                pair[32..].copy_from_slice(branch);
+                sha256d(&pair)
+            });
+            let mut reference: Vec<[u8; 32]> = core::iter::once(coinbase)
+                .chain(txids).collect();
+            while reference.len() > 1 {
+                if reference.len() % 2 == 1 {
+                    reference.push(*reference.last().unwrap());
+                }
+                reference = reference.chunks_exact(2)
+                    .map(|p| sha256d(&[p[0], p[1]].concat())).collect();
+            }
+            assert_eq!(folded, reference[0], "{n} transactions");
         }
     }
 

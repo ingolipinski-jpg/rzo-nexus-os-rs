@@ -72,40 +72,71 @@ pub fn body_len(body: &[Part]) -> usize {
 /// (3–4 MB); stops at the first `false` from `out`.
 pub fn write_body(body: &[Part], out: &mut dyn FnMut(&[u8]) -> bool) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = Vec::with_capacity(4096);
+    const CAP: usize = 4096;
+    // Ordinary getblocktemplate, waitfornewblock and other small RPCs
+    // already contain the complete JSON request. No staging allocation/copy.
+    if let [Part::Raw(bytes)] = body {
+        return bytes.chunks(CAP).all(|chunk| out(chunk));
+    }
+    // For submitblock, fill the bounded buffer across transaction boundaries.
+    let mut buf = Vec::with_capacity(CAP);
     for p in body {
-        let (bytes, hex) = match p {
+        let (mut bytes, hex) = match p {
             Part::Raw(b) => (*b, false),
             Part::Hex(b) => (*b, true),
         };
-        for chunk in bytes.chunks(2048) {
-            if buf.len() + 2 * chunk.len() > 4096 {
-                if !out(&buf) {
-                    return false;
-                }
+        let width = if hex { 2 } else { 1 };
+        while !bytes.is_empty() {
+            let n = ((CAP - buf.len()) / width).min(bytes.len());
+            if n == 0 {
+                if !out(&buf) { return false; }
                 buf.clear();
+                continue;
             }
+            let (chunk, rest) = bytes.split_at(n);
             if hex {
-                for b in chunk {
+                for &b in chunk {
                     buf.push(HEX[(b >> 4) as usize]);
                     buf.push(HEX[(b & 15) as usize]);
                 }
             } else {
                 buf.extend_from_slice(chunk);
             }
+            bytes = rest;
         }
     }
     buf.is_empty() || out(&buf)
 }
 
+/// Complete a partially accepted HTTP body chunk without resending its
+/// prefix. Stop on no progress, error or impossible transport count.
+#[cfg(any(test, target_os = "espidf"))]
+fn write_fully(mut data: &[u8], mut write: impl FnMut(&[u8]) -> core::ffi::c_int) -> bool {
+    while !data.is_empty() {
+        let n = write(data);
+        if n <= 0 || n as usize > data.len() { return false; }
+        data = &data[n as usize..];
+    }
+    true
+}
+
 /// A JSON-RPC POST to the node.
 pub trait Rpc {
+    /// A separate transport for the one in-flight full template. Mocks and
+    /// transports without independent connections retain the serial path.
+    fn independent(&self) -> Option<Box<dyn Rpc + Send>> { None }
     /// Sends `body`; the answer arrives in pieces in `sink`.
     fn post(
         &mut self,
         body: &[Part],
         sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>,
     ) -> Result<(), Fail>;
+}
+
+impl Rpc for Box<dyn Rpc + Send> {
+    fn post(&mut self, body: &[Part], sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>) -> Result<(), Fail> {
+        (**self).post(body, sink)
+    }
 }
 
 /// A small answer (not a template) as a document; its `result` or the RPC
@@ -196,14 +227,54 @@ pub fn wait_for_new_block(
 
 /// A new template, read as it arrives.
 pub fn template(rpc: &mut impl Rpc) -> Result<Template, Fail> {
+    template_profiled(rpc).map(|(t, _)| t)
+}
+
+#[derive(Default)]
+struct TemplateTiming {
+    bytes: u64,
+    chunks: u64,
+    first_chunk_us: u64,
+    rpc_total_us: u64,
+    parser_feed_us: u64,
+    parser_finish_us: u64,
+}
+
+fn template_profiled(rpc: &mut impl Rpc) -> Result<(Template, TemplateTiming), Fail> {
+    template_cancellable(rpc, || false)
+}
+
+fn template_cancellable(rpc: &mut impl Rpc, cancelled: impl Fn() -> bool) -> Result<(Template, TemplateTiming), Fail> {
     let mut p = Parser::new();
+    let mut timing = TemplateTiming::default();
+    let started = std::time::Instant::now();
     rpc.post(
         &[Part::Raw(
             br#"{"jsonrpc":"1.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}"#,
         )],
-        &mut |c| p.feed(c),
+        &mut |c| {
+            if cancelled() {
+                return Err(gbt_parse::Error::Syntax("superseded template"));
+            }
+            if timing.chunks == 0 {
+                timing.first_chunk_us = started.elapsed().as_micros() as u64;
+            }
+            timing.bytes += c.len() as u64;
+            timing.chunks += 1;
+            let feed_started = std::time::Instant::now();
+            let result = p.feed(c);
+            timing.parser_feed_us += feed_started.elapsed().as_micros() as u64;
+            result
+        },
     )?;
-    p.finish().map_err(Fail::Answer)
+    if cancelled() {
+        return Err(Fail::Answer(gbt_parse::Error::Syntax("superseded template")));
+    }
+    timing.rpc_total_us = started.elapsed().as_micros() as u64;
+    let finish_started = std::time::Instant::now();
+    let t = p.finish().map_err(Fail::Answer)?;
+    timing.parser_finish_us = finish_started.elapsed().as_micros() as u64;
+    Ok((t, timing))
 }
 
 /// The next block as `getmininginfo` tells it (Bitcoin Core 29 and newer):
@@ -369,6 +440,7 @@ pub fn run(
     let mut long_poll = true;
     // the tip and since when (ms)
     let mut tip_since: Option<([u8; 32], u64)> = None;
+    let mut pending_tip = None;
     loop {
         if hooks.exit_requested() {
             return None;
@@ -383,11 +455,14 @@ pub fn run(
                 s.tip = None;
                 s.fetched_ms = None;
             }
+            pending_tip = None;
             hooks.sleep_ms(100);
             continue;
         }
         let known = lock().tip;
-        let tip = match known {
+        let tip = if let Some(tip) = pending_tip.take() {
+            tip
+        } else { match known {
             Some(k) if long_poll => match wait_for_new_block(rpc, &k, WAIT_MS) {
                 Ok(t) => t,
                 // an older node, or not allowed for the RPC user
@@ -407,7 +482,7 @@ pub fn run(
                 Ok(t) => t,
                 Err(e) => return Some(e),
             },
-        };
+        }};
         hooks.node_answered();
         let now = hooks.now_ms();
         match tip_since {
@@ -424,48 +499,14 @@ pub fn run(
             }
             _ => tip_since = Some((tip, now)),
         }
-        // a new block: at once an empty job on it, then the full template
-        let before = {
-            let s = lock();
-            match s.works.back() {
-                Some((_, w)) if s.tip != Some(tip) => Some((
-                    w.template.version,
-                    w.template.curtime,
-                    s.fetched_ms.unwrap_or(now),
-                )),
-                _ => None,
-            }
-        };
-        if let Some((version, curtime, fetched)) = before {
-            match next_block(rpc) {
-                Ok(next) => {
-                    let before = Template {
-                        version,
-                        curtime,
-                        ..Template::default()
-                    };
-                    let secs = (now.saturating_sub(fetched) / 1000) as u32;
-                    let t = empty_template(&before, tip, next, secs);
-                    lock().works.clear();
-                    match publish(t, session, hooks, now) {
-                        Ok((work, id)) => log!(
-                            Info,
-                            tag,
-                            "GBT: empty job {id} for height {} until the template is read",
-                            work.template.height
-                        ),
-                        Err(e) => log!(Error, tag, "GBT: no coinbase for the empty job: {e:?}"),
-                    }
-                    // the full template right after
-                    lock().fetched_ms = None;
-                }
-                Err(e) => log!(
-                    Warn,
-                    tag,
-                    "GBT: no empty job on the new block (getmininginfo: {e:?}; Bitcoin Core 29+, allowed for the RPC user)"
-                ),
-            }
+        // A new tip gets the fast job before a full-template fetch.
+        match fast_empty(rpc, hooks, session, tag, tip, now) {
+            Ok(Some(newer)) => { pending_tip = Some(newer); continue; }
+            Ok(None) => {}
+            Err(e) => return Some(e),
         }
+        if hooks.exit_requested() { return None; }
+        if hooks.on_hold() { continue; }
         let due = {
             let s = lock();
             s.tip != Some(tip) || s.fetched_ms.is_none()
@@ -487,23 +528,62 @@ pub fn run(
             let started = hooks.now_ms();
             // counted until it is a work (or dropped)
             let _reading = Reading::new();
-            let t = match template(rpc) {
+            if let Some(worker_rpc) = rpc.independent() {
+                match fetch_parallel(rpc, worker_rpc, hooks, session, tag, tip, &mut long_poll) {
+                    Ok(Fetch::Ready(prepared)) => {
+                        let Prepared { work, timing, work_us } = prepared;
+                        let clean = lock().tip != Some(work.template.prev_hash);
+                        log_template_timing(&work.template, &timing);
+                        let (work, id) = publish_prepared(work, session, hooks, now, work_us);
+                        log!(Info, tag,
+                            "GBT: template for height {} with {} transactions in {} ms, job {id}{}",
+                            work.template.height, work.template.transactions.len(),
+                            hooks.now_ms().saturating_sub(started),
+                            if clean { " (new block)" } else { "" });
+                        continue;
+                    }
+                    Ok(Fetch::Retry(newer)) => { pending_tip = Some(newer); continue; }
+                    Ok(Fetch::Hold) => continue,
+                    Ok(Fetch::Stop) => return None,
+                    Ok(Fetch::Unavailable) => {} // normal serial fallback on thread allocation failure
+                    Err(e) => return Some(e),
+                }
+            }
+            let (t, timing) = match template_profiled(rpc) {
                 Ok(t) => t,
                 Err(e) => return Some(e),
             };
-            if hooks.on_hold() {
+            log_template_timing(&t, &timing);
+            if hooks.exit_requested() { return None; }
+            if hooks.on_hold() { continue; }
+            // Even the serial fallback must not publish work for an outdated tip.
+            let latest = match best_block_hash(rpc) { Ok(h) => h, Err(e) => return Some(e) };
+            if t.prev_hash != latest {
+                pending_tip = Some(latest);
                 continue;
             }
             let fetched = now;
             let (work, id, clean) = {
                 let new_block = lock().tip != Some(t.prev_hash);
-                match publish(t, session, hooks, fetched) {
-                    Ok((w, id)) => (w, id, new_block),
+                let (payout, en1) = payout_parts(session);
+                let started_work = std::time::Instant::now();
+                let work = match Work::new(t, &payout, TAG, &en1, EXTRANONCE2_LEN) {
+                    Ok(w) => Arc::new(w),
                     Err(e) => {
                         log!(Error, tag, "GBT: no coinbase for the template: {e:?}");
                         return Some(Fail::Answer(gbt_parse::Error::Field("coinbase")));
                     }
+                };
+                let work_us = started_work.elapsed().as_micros() as u64;
+                let latest = match best_block_hash(rpc) { Ok(h) => h, Err(e) => return Some(e) };
+                if latest != work.template.prev_hash {
+                    pending_tip = Some(latest);
+                    continue;
                 }
+                if hooks.exit_requested() { return None; }
+                if hooks.on_hold() { continue; }
+                let (w, id) = publish_prepared(work, session, hooks, fetched, work_us);
+                (w, id, new_block)
             };
             log!(
                 Info,
@@ -530,6 +610,135 @@ pub fn run(
     }
 }
 
+// Only one full-template worker per connection. The ordinary pool task
+// remains in charge of all job publication and chain-tip transitions.
+const FETCH_WAIT_MS: u32 = 250;
+
+struct Prepared {
+    work: Arc<Work>,
+    timing: TemplateTiming,
+    work_us: u64,
+}
+enum Fetch { Ready(Prepared), Retry([u8; 32]), Stop, Hold, Unavailable }
+enum Decision { Ready([u8; 32]), Retry([u8; 32]), Stop, Hold }
+
+fn log_template_timing(t: &Template, timing: &TemplateTiming) {
+    log!(Info, c"rzo_gbt_timing",
+        "height={} txs={} bytes={} chunks={} first_chunk_us={} rpc_total_us={} parser_feed_us={} parser_finish_us={} rpc_other_us={}",
+        t.height, t.transactions.len(), timing.bytes, timing.chunks,
+        timing.first_chunk_us, timing.rpc_total_us, timing.parser_feed_us,
+        timing.parser_finish_us, timing.rpc_total_us.saturating_sub(timing.parser_feed_us));
+}
+
+// Bind getmininginfo's height/bits to the observed tip, rather than mixing
+// metadata for a later block with an earlier previousblockhash.
+fn fast_empty(rpc: &mut impl Rpc, hooks: &mut impl Hooks, session: &Mutex<Session>, tag: &core::ffi::CStr,
+              tip: [u8; 32], now: u64) -> Result<Option<[u8; 32]>, Fail> {
+    let before = {
+        let s = session.lock().unwrap_or_else(|e| e.into_inner());
+        s.works.back().filter(|_| s.tip != Some(tip)).map(|(_, w)|
+            (w.template.version, w.template.curtime, s.fetched_ms.unwrap_or(now)))
+    };
+    let Some((version, curtime, fetched)) = before else { return Ok(None); };
+    let next = match next_block(rpc) {
+        Ok(n) => n,
+        Err(e) => {
+            log!(Warn, tag, "GBT: no empty job on the new block (getmininginfo: {e:?})");
+            return Ok(None);
+        }
+    };
+    let latest = best_block_hash(rpc)?;
+    if latest != tip { return Ok(Some(latest)); }
+    if next.0 == 0 || gbt::target(next.1).is_none() {
+        return Ok(None);
+    }
+    if hooks.exit_requested() || hooks.on_hold() { return Ok(None); }
+    let before = Template { version, curtime, ..Template::default() };
+    let secs = (now.saturating_sub(fetched) / 1000).min(u32::MAX as u64) as u32;
+    let t = empty_template(&before, tip, next, secs);
+    session.lock().unwrap_or_else(|e| e.into_inner()).works.clear();
+    match publish(t, session, hooks, now) {
+        Ok((work, id)) => log!(Info, tag, "GBT: empty job {id} for height {} until the template is read", work.template.height),
+        Err(e) => log!(Error, tag, "GBT: no coinbase for the empty job: {e:?}"),
+    }
+    session.lock().unwrap_or_else(|e| e.into_inner()).fetched_ms = None;
+    Ok(None)
+}
+
+fn fetch_parallel(rpc: &mut impl Rpc, mut worker_rpc: Box<dyn Rpc + Send>, hooks: &mut impl Hooks,
+                  session: &Mutex<Session>, tag: &core::ffi::CStr, expected: [u8; 32],
+                  long_poll: &mut bool) -> Result<Fetch, Fail> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancel);
+    let (payout, en1) = payout_parts(session);
+    let worker = match std::thread::Builder::new().name("rzo-gbt-fetch".into()).stack_size(16 * 1024).spawn(move || {
+        let _reading = Reading::new();
+        let (t, timing) = template_cancellable(&mut worker_rpc, || stop.load(Ordering::Acquire))?;
+        if stop.load(Ordering::Acquire) {
+            return Err(Fail::Answer(gbt_parse::Error::Syntax("superseded template")));
+        }
+        let started = std::time::Instant::now();
+        let work = Arc::new(Work::new(t, &payout, TAG, &en1, EXTRANONCE2_LEN)
+            .map_err(|_| Fail::Answer(gbt_parse::Error::Field("coinbase")))?);
+        Ok::<Prepared, Fail>(Prepared { work, timing, work_us: started.elapsed().as_micros() as u64 })
+    }) {
+        Ok(w) => w,
+        Err(_) => {
+            log!(Warn, tag, "GBT: template worker unavailable, using serial fetch");
+            return Ok(Fetch::Unavailable);
+        }
+    };
+    // All exits pass through cancel + join. A superseded worker can never
+    // publish a job, and we never start another full fetch until it exits.
+    let decision = (|| -> Result<Decision, Fail> {
+        loop {
+            if hooks.exit_requested() { return Ok(Decision::Stop); }
+            if hooks.on_hold() { return Ok(Decision::Hold); }
+            let finished = worker.is_finished();
+            let latest = if finished {
+                best_block_hash(rpc)?
+            } else if *long_poll {
+                match wait_for_new_block(rpc, &expected, FETCH_WAIT_MS) {
+                    Ok(t) => t,
+                    Err(Fail::Http(_) | Fail::Answer(gbt_parse::Error::Rpc(_))) => {
+                        *long_poll = false;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                hooks.sleep_ms(FETCH_WAIT_MS);
+                best_block_hash(rpc)?
+            };
+            hooks.node_answered();
+            if latest != expected {
+                cancel.store(true, Ordering::Release);
+                // Publish fast work on the fresh tip while the obsolete
+                // transfer is still unwinding. Do not wait for its join.
+                let now = hooks.now_ms();
+                let newer = fast_empty(rpc, hooks, session, tag, latest, now)?;
+                return Ok(Decision::Retry(newer.unwrap_or(latest)));
+            }
+            if finished { return Ok(Decision::Ready(latest)); }
+        }
+    })();
+    if !matches!(&decision, Ok(Decision::Ready(_))) { cancel.store(true, Ordering::Release); }
+    let result = worker.join().map_err(|_| Fail::Answer(gbt_parse::Error::Syntax("template worker failed")))?;
+    match decision? {
+        Decision::Ready(latest) => {
+            let prepared = result?;
+            if hooks.exit_requested() { return Ok(Fetch::Stop); }
+            if hooks.on_hold() { return Ok(Fetch::Hold); }
+            if prepared.work.template.prev_hash != latest { return Ok(Fetch::Retry(latest)); }
+            Ok(Fetch::Ready(prepared))
+        }
+        Decision::Retry(tip) => Ok(Fetch::Retry(tip)),
+        Decision::Stop => Ok(Fetch::Stop),
+        Decision::Hold => Ok(Fetch::Hold),
+    }
+}
+
 /// Makes `t` the newest work and hands it to the job pipeline (clean when
 /// it is on another block than the work before).
 fn publish(
@@ -538,11 +747,19 @@ fn publish(
     hooks: &mut impl Hooks,
     now: u64,
 ) -> Result<(Arc<Work>, u32), gbt::Error> {
-    let (payout, en1) = {
-        let s = session.lock().unwrap_or_else(|e| e.into_inner());
-        (s.payout.clone(), s.extranonce1.clone())
-    };
+    let (payout, en1) = payout_parts(session);
+    let work_started = std::time::Instant::now();
     let work = Arc::new(Work::new(t, &payout, TAG, &en1, EXTRANONCE2_LEN)?);
+    let work_us = work_started.elapsed().as_micros() as u64;
+    Ok(publish_prepared(work, session, hooks, now, work_us))
+}
+
+fn payout_parts(session: &Mutex<Session>) -> (Vec<u8>, Vec<u8>) {
+    let s = session.lock().unwrap_or_else(|e| e.into_inner());
+    (s.payout.clone(), s.extranonce1.clone())
+}
+
+fn publish_prepared(work: Arc<Work>, session: &Mutex<Session>, hooks: &mut impl Hooks, now: u64, work_us: u64) -> (Arc<Work>, u32) {
     let (id, clean) = {
         let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
         let prev = work.template.prev_hash;
@@ -557,8 +774,13 @@ fn publish(
         s.fetched_ms = Some(now);
         (id, clean)
     };
+    let handoff_started = std::time::Instant::now();
     hooks.job(&work, id, clean, pool_difficulty(work.template.bits));
-    Ok((work, id))
+    log!(Info, c"rzo_gbt_publish",
+        "height={} job={} clean={} txs={} work_us={} handoff_us={}",
+        work.template.height, id, clean, work.template.transactions.len(), work_us,
+        handoff_started.elapsed().as_micros() as u64);
+    (work, id)
 }
 
 /// What became of a share.
@@ -641,6 +863,7 @@ pub fn payout_address(user: &str) -> &str {
 
 /// The node's RPC over HTTP (esp_http_client), one request per call.
 #[cfg(target_os = "espidf")]
+#[derive(Clone)]
 pub struct HttpRpc {
     url: std::ffi::CString,
     auth: std::ffi::CString,
@@ -663,6 +886,7 @@ impl HttpRpc {
 
 #[cfg(target_os = "espidf")]
 impl Rpc for HttpRpc {
+    fn independent(&self) -> Option<Box<dyn Rpc + Send>> { Some(Box::new(self.clone())) }
     fn post(
         &mut self,
         body: &[Part],
@@ -675,7 +899,7 @@ impl Rpc for HttpRpc {
         if c.open(body_len(body)) != crate::idf::ESP_OK {
             return Err(Fail::Connect);
         }
-        if !write_body(body, &mut |b| c.write(b) == b.len() as core::ffi::c_int) {
+        if !write_body(body, &mut |b| write_fully(b, |remaining| c.write(remaining))) {
             return Err(Fail::Connect);
         }
         if c.fetch_headers() < 0 {
@@ -704,6 +928,7 @@ impl Rpc for HttpRpc {
 /// The node's RPC over a plain TCP connection (host builds: tools and
 /// tests).
 #[cfg(not(target_os = "espidf"))]
+#[derive(Clone)]
 pub struct HttpRpc {
     addr: String,
     auth: String,
@@ -726,6 +951,7 @@ impl HttpRpc {
 
 #[cfg(not(target_os = "espidf"))]
 impl Rpc for HttpRpc {
+    fn independent(&self) -> Option<Box<dyn Rpc + Send>> { Some(Box::new(self.clone())) }
     fn post(
         &mut self,
         body: &[Part],
@@ -764,6 +990,36 @@ impl Rpc for HttpRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rzo_rpc_body_packing_and_partial_write() {
+        let raw = vec![b'x'; 4095];
+        let data = vec![0xab; 10_000];
+        let parts = [Part::Raw(&raw), Part::Hex(&data[..3000]), Part::Hex(&[]),
+            Part::Hex(&data[3000..]), Part::Raw(b"tail")];
+        let expected = [raw.as_slice(), crate::util::cutil::to_hex(&data).as_bytes(), b"tail"].concat();
+        let mut actual = Vec::new();
+        let mut sizes = Vec::new();
+        assert!(write_body(&parts, &mut |b| {
+            assert!(!b.is_empty() && b.len() <= 4096);
+            sizes.push(b.len());
+            write_fully(b, |remaining| {
+                let n = remaining.len().min(137);
+                actual.extend_from_slice(&remaining[..n]);
+                n as core::ffi::c_int
+            })
+        }));
+        assert_eq!(actual, expected);
+        assert_eq!(sizes, [4095, 4096, 4096, 4096, 4096, 3620]);
+        let request = b"small rpc";
+        assert!(write_body(&[Part::Raw(request)], &mut |b| {
+            assert_eq!(b.as_ptr(), request.as_ptr());
+            true
+        }));
+        for n in [-1, 0, 4] {
+            assert!(!write_fully(b"abc", |_| n));
+        }
+    }
 
     #[test]
     fn body_in_chunks() {
@@ -961,6 +1217,78 @@ mod tests {
 
     fn session() -> Mutex<Session> {
         Mutex::new(Session::new(vec![0x51], vec![1, 2, 3, 4]))
+    }
+
+    #[test]
+    fn rzo_parallel_discards_superseded_template_before_worker_finishes() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        #[derive(Default)]
+        struct State { downloading: AtomicBool, empty_published: AtomicBool }
+        struct ParallelRpc(Arc<State>);
+        fn wait_flag(flag: &AtomicBool) {
+            let started = Instant::now();
+            while !flag.load(Ordering::Acquire) {
+                assert!(started.elapsed() < Duration::from_secs(5), "parallel handoff timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        impl Rpc for ParallelRpc {
+            fn post(&mut self, body: &[Part], sink: &mut dyn FnMut(&[u8]) -> Result<(), gbt_parse::Error>) -> Result<(), Fail> {
+                let mut bytes = Vec::new();
+                assert!(write_body(body, &mut |b| { bytes.extend_from_slice(b); true }));
+                let method = String::from_utf8_lossy(&bytes);
+                let response = if method.contains("getblocktemplate") {
+                    self.0.downloading.store(true, Ordering::Release);
+                    // The old fetch cannot complete until the new job is published.
+                    wait_flag(&self.0.empty_published);
+                    template_json(7)
+                } else if method.contains("waitfornewblock") {
+                    wait_flag(&self.0.downloading);
+                    format!(r#"{{"result":{{"hash":"{:064x}","height":8}},"error":null,"id":1}}"#, 8)
+                } else if method.contains("getbestblockhash") {
+                    format!(r#"{{"result":"{:064x}","error":null,"id":1}}"#, 8)
+                } else if method.contains("getmininginfo") {
+                    r#"{"result":{"blocks":8,"chain":"regtest","next":{"height":9,"bits":"207fffff"}},"error":null,"id":1}"#.into()
+                } else { panic!("unexpected RPC"); };
+                sink(response.as_bytes()).map_err(Fail::Answer)
+            }
+        }
+        struct H { state: Arc<State>, jobs: Vec<(u32,bool)> }
+        impl Hooks for H {
+            fn exit_requested(&mut self) -> bool { false }
+            fn on_hold(&mut self) -> bool { false }
+            fn node_answered(&mut self) {}
+            fn now_ms(&mut self) -> u64 { 1000 }
+            fn sleep_ms(&mut self, ms: u32) { std::thread::sleep(Duration::from_millis(ms as u64)); }
+            fn job(&mut self, work: &Work, _: u32, clean: bool, _: u32) {
+                self.jobs.push((work.template.height,clean));
+                if work.template.height == 9 { self.state.empty_published.store(true, Ordering::Release); }
+            }
+        }
+        let state = Arc::new(State::default());
+        let mut h = H { state: state.clone(), jobs: vec![] };
+        let s = session();
+        let mut parser = Parser::new();
+        parser.feed(template_json(7).as_bytes()).unwrap();
+        publish(parser.finish().unwrap(), &s, &mut h, 0).unwrap();
+        let mut old_tip = [0;32]; old_tip[0] = 7;
+        let mut new_tip = [0;32]; new_tip[0] = 8;
+        // An intervening tip must not combine metadata for tip 8 with tip 9.
+        let mut incorrect_tip = [0;32]; incorrect_tip[0] = 9;
+        assert_eq!(fast_empty(&mut ParallelRpc(state.clone()), &mut h, &s,
+            c"test", incorrect_tip, 1000).unwrap(), Some(new_tip));
+        assert_eq!(h.jobs, [(8,true)]);
+        let mut long_poll = true;
+        let result = fetch_parallel(&mut ParallelRpc(state.clone()), Box::new(ParallelRpc(state)),
+            &mut h, &s, c"test", old_tip, &mut long_poll).unwrap();
+        assert!(matches!(result, Fetch::Retry(tip) if tip == new_tip));
+        assert_eq!(h.jobs, [(8,true),(9,true)]);
+        let s = s.lock().unwrap();
+        assert_eq!(s.tip, Some(new_tip));
+        assert!(s.fetched_ms.is_none());
+        assert_eq!(s.works.len(), 1);
+        assert!(s.works.back().unwrap().1.template.transactions.is_empty());
     }
 
     #[test]

@@ -446,7 +446,7 @@ pub(crate) mod api {
             let ok = crate::idf::task::spawn_psram(
                 hashrate_task,
                 c"hr_monitor",
-                4096,
+                8192,
                 a as *const asic::Handle as usize,
                 10,
             );

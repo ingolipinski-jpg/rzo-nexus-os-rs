@@ -3,7 +3,6 @@
 //! coinbase transaction, merkle root and the job's hash fields.
 
 use core::ffi::c_char;
-use std::io::Write;
 
 use super::{MiningNotify, EXTRANONCE2_LEN};
 use crate::mining::{merkle_root, JobHashes};
@@ -23,9 +22,40 @@ pub struct Job {
 /// extranonce2 as `len` bytes of hex: the low `len` bytes of the counter,
 /// zero-padded (a counter that outgrows `len` keeps its *low* digits).
 pub fn extranonce2_hex(counter: u32, len: usize) -> String {
-    let digits = 2 * len;
-    let full = format!("{counter:0digits$x}");
-    full[full.len() - digits..].to_string()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 * len);
+    for _ in 4..len {
+        out.push_str("00");
+    }
+    let bytes = counter.to_be_bytes();
+    for &byte in &bytes[4 - len.min(4)..] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+/// Valid SV1 coinbase parts are byte-aligned hex. Decode them straight
+/// into the final binary transaction. Retain the former concatenation
+/// semantics on odd boundaries (including invalid digit handling).
+fn coinbase_bytes(parts: [&[u8]; 4]) -> Vec<u8> {
+    let len = parts.iter().map(|p| p.len()).sum::<usize>();
+    let mut tx = vec![0u8; len / 2];
+    if parts.iter().all(|p| p.len() % 2 == 0) {
+        let mut offset = 0;
+        for part in parts {
+            let end = offset + part.len() / 2;
+            hex2bin(part, &mut tx[offset..end]);
+            offset = end;
+        }
+    } else {
+        let mut hex = Vec::with_capacity(len);
+        for part in parts {
+            hex.extend_from_slice(part);
+        }
+        hex2bin(&hex, &mut tx);
+    }
+    tx
 }
 
 /// Builds the job's hash fields for the notify, extranonce1 (hex) and the
@@ -59,14 +89,7 @@ pub fn build_parts(
     let extranonce2 = extranonce2_hex(extranonce2, extranonce2_len as usize);
     let [coinbase_1, extranonce1, coinbase_2] = coinbase;
 
-    let mut tx_hex = Vec::with_capacity(
-        coinbase_1.len() + extranonce1.len() + extranonce2.len() + coinbase_2.len(),
-    );
-    for part in [coinbase_1, extranonce1, extranonce2.as_bytes(), coinbase_2] {
-        let _ = tx_hex.write_all(part);
-    }
-    let mut tx = vec![0u8; tx_hex.len() / 2];
-    hex2bin(&tx_hex, &mut tx);
+    let tx = coinbase_bytes([coinbase_1, extranonce1, extranonce2.as_bytes(), coinbase_2]);
 
     let root = merkle_root(&tx, merkle_branches);
     Some((JobHashes::new(root, prev_block_hash), extranonce2))
@@ -75,6 +98,30 @@ pub fn build_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rzo_coinbase_direct_decode_matches_previous() {
+        let input = b"0123456789aBcDeFz12345";
+        for a in 0..=input.len() {
+            for b in a..=input.len() {
+                for c in b..=input.len() {
+                    let parts = [&input[..a], &input[a..b], &input[b..c], &input[c..]];
+                    let mut expected = vec![0; input.len() / 2];
+                    hex2bin(input, &mut expected);
+                    assert_eq!(coinbase_bytes(parts), expected);
+                    let aligned = [b"1234".as_slice(), b"AB".as_slice(), b"00".as_slice(), b"zF".as_slice()];
+                    assert_eq!(coinbase_bytes(aligned), [0x12, 0x34, 0xab, 0, 0x0f]);
+                }
+            }
+        }
+        for len in 0..=16 {
+            for counter in [0u32, 1, 0xff, 0x12345678, u32::MAX] {
+                let digits = len * 2;
+                let old = format!("{counter:0digits$x}");
+                assert_eq!(extranonce2_hex(counter, len), &old[old.len()-digits..]);
+            }
+        }
+    }
 
     #[test]
     fn extranonce2_formatting() {

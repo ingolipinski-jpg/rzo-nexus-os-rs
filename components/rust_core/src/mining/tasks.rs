@@ -14,6 +14,7 @@
 //!   read by the HTTP and influx tasks) is behind a lock.
 
 use core::ffi::{c_int, CStr};
+use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,8 @@ static TRIGGER: Mutex<bool> = Mutex::new(false);
 static WAKE: Condvar = Condvar::new();
 const METRICS_PERIOD: Duration = Duration::from_secs(30);
 const IDLE_BACKOFF: Duration = Duration::from_millis(10);
+// Recover transient TX failures without waiting a whole normal job period.
+const DISPATCH_RETRY_MS: u64 = 10;
 
 /// Wakes the job task (new work from a pool).
 pub fn trigger() {
@@ -88,6 +91,7 @@ pub struct JobTask {
     extranonce2: u32,
     slave_counters: [u32; CAN_SLAVE_MAX],
     last_send: Option<Instant>,
+    consecutive_tx_failures: u32,
     metrics: DispatchMetrics,
 }
 
@@ -107,6 +111,7 @@ impl Default for JobTask {
             extranonce2: 0,
             slave_counters: [0; CAN_SLAVE_MAX],
             last_send: None,
+            consecutive_tx_failures: 0,
             metrics: DispatchMetrics::default(),
         }
     }
@@ -119,6 +124,7 @@ impl JobTask {
         self.metrics.attempts += 1;
         let Some(pool) = env.next_pool() else {
             self.metrics.no_work += 1;
+            self.consecutive_tx_failures = 0;
             return false;
         };
         let bits = jobs::extranonce2_bits(pool);
@@ -131,14 +137,17 @@ impl JobTask {
         };
         let Some(job) = jobs::build(pool, e2, true, |d| env.select_asic_diff(pool, d)) else {
             self.metrics.no_work += 1;
+            self.consecutive_tx_failures = 0;
             return false;
         };
         if !job.is_current() {
             self.metrics.obsolete += 1;
+            self.consecutive_tx_failures = 0;
             return false;
         }
         if !env.set_difficulty_mask(job.asic_diff) {
             self.metrics.mask_fail += 1;
+            self.consecutive_tx_failures = self.consecutive_tx_failures.saturating_add(1);
             jobs::retry_failed_dispatch(&job);
             return false;
         }
@@ -147,10 +156,12 @@ impl JobTask {
         let sent_at = Instant::now();
         let Some(id) = env.send_work(counter, &job) else {
             self.metrics.dispatch_fail += 1;
+            self.consecutive_tx_failures = self.consecutive_tx_failures.saturating_add(1);
             jobs::retry_failed_dispatch(&job);
             return false;
         };
         self.last_send = Some(sent_at);
+        self.consecutive_tx_failures = 0;
         self.metrics.sent += 1;
 
         let master_job = job;
@@ -194,13 +205,20 @@ impl JobTask {
             let changed = current != interval;
             interval = current;
             let sent = self.send_next(env);
+            let now = Instant::now();
+            let period = Duration::from_millis(interval as u64);
             deadline = next_deadline(
                 deadline,
-                Instant::now(),
-                Duration::from_millis(interval as u64),
+                now,
+                period,
                 changed,
                 if sent { self.last_send } else { None },
             );
+            if self.consecutive_tx_failures != 0 {
+                // Do not turn a persistent transport failure into a busy loop.
+                // A new-work trigger still wakes the task immediately.
+                deadline = deadline.min(now + dispatch_retry_delay(period, self.consecutive_tx_failures));
+            }
             let elapsed = reported.elapsed();
             if elapsed >= METRICS_PERIOD {
                 let m = std::mem::take(&mut self.metrics);
@@ -229,6 +247,13 @@ fn next_deadline(
     } else {
         previous
     }
+}
+
+/// Exponential retry, capped at the configured normal period. The first
+/// failure retries in at most 10 ms; persistent failures return to cadence.
+fn dispatch_retry_delay(period: Duration, failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(32);
+    period.min(Duration::from_millis(DISPATCH_RETRY_MS << shift))
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +359,34 @@ const TAG: &CStr = c"asic_result";
 pub struct ResultTask {
     seen: Seen,
     metrics: ResultMetrics,
+    // Only network-target results, never ordinary shares. Allocate lazily.
+    pending_candidates: VecDeque<PendingCandidate>,
+}
+
+const MAX_PENDING_CANDIDATES: usize = 8;
+
+struct PendingCandidate {
+    job: Job,
+    nonce: u32,
+    version: u32,
+    retry_at: Instant,
+    delay: Duration,
+}
+
+impl PendingCandidate {
+    fn key(&self) -> u64 {
+        ((self.nonce as u64) << 32) | self.version as u64
+    }
+
+    fn new(job: Job, nonce: u32, version: u32, now: Instant) -> Self {
+        let delay = Duration::from_millis(20);
+        Self { job, nonce, version, retry_at: now + delay, delay }
+    }
+
+    fn backoff(&mut self, now: Instant) {
+        self.delay = (self.delay * 2).min(Duration::from_secs(1));
+        self.retry_at = now + self.delay;
+    }
 }
 
 /// Local processing observations, not pool-side accepted shares.
@@ -360,6 +413,49 @@ fn idle_delay(elapsed: Duration) -> Option<Duration> {
 }
 
 impl ResultTask {
+    fn submit_verified(&mut self, env: &mut impl ResultEnv, job: &Job, nonce: u32, version: u32) -> bool {
+        let started = Instant::now();
+        let ok = env.submit_share(job.pool_id, job.job_id(), job.extranonce2(), job.ntime, nonce, version, job.version);
+        self.metrics.submit_max_us = self.metrics.submit_max_us.max(started.elapsed().as_micros() as u64);
+        if ok {
+            self.metrics.submit_ok += 1;
+        } else {
+            self.metrics.submit_fail += 1;
+        }
+        ok
+    }
+
+    fn discard_invalidated_candidates(&mut self) {
+        self.pending_candidates.retain(|p| {
+            let current = p.job.is_current();
+            if !current {
+                log!(Warn, TAG, "Block candidate retry stopped: original work epoch invalidated");
+            }
+            current
+        });
+    }
+
+    // Retry independently of new ASIC results and the 32-entry seen ring.
+    // One due candidate per loop, to leave time for incoming ASIC frames.
+    // The existing ResultEnv bool means transport success/processed GBT,
+    // NOT a remote Stratum acceptance acknowledgement.
+    fn retry_candidate(&mut self, env: &mut impl ResultEnv, now: Instant) {
+        if self.pending_candidates.is_empty() { return; }
+        self.discard_invalidated_candidates();
+        let Some(i) = self.pending_candidates.iter().position(|p| p.retry_at <= now) else { return; };
+        let Some(mut pending) = self.pending_candidates.remove(i) else { return; };
+        if !pending.job.is_current() { return; }
+        if self.submit_verified(env, &pending.job, pending.nonce, pending.version) {
+            // Reinstall completion even if ordinary results evicted the old slot.
+            let (slot, _, _) = self.seen.observe(pending.job.generation(), pending.key());
+            self.seen.complete(slot, true);
+            log!(Info, TAG, "Block candidate retry processed by submit path (not necessarily accepted)");
+        } else if pending.job.is_current() {
+            pending.backoff(Instant::now().max(now));
+            self.pending_candidates.push_back(pending);
+        }
+    }
+
     /// Handles one response of the chain.
     pub fn handle(&mut self, env: &mut impl ResultEnv, r: TaskResult) {
         if r.is_reg_resp != 0 {
@@ -384,6 +480,14 @@ impl ResultTask {
         };
         let version = crate::mining::rolled_header_version(j.version, j.version_mask, r.rolled_version);
         let key = ((r.nonce as u64) << 32) | version as u64;
+        // A pending verified candidate stays owned by the retry path even
+        // after its short recent-nonce entry has been overwritten.
+        if self.pending_candidates.iter().any(|p| p.job.generation() == j.generation() && p.key() == key) {
+            self.metrics.duplicates += 1;
+            self.metrics.duplicate_skipped += 1;
+            *DUPLICATES.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            return;
+        }
         let (slot, duplicate, complete) = self.seen.observe(j.generation(), key);
         if duplicate {
             self.metrics.duplicates += 1;
@@ -422,29 +526,27 @@ impl ResultTask {
             self.metrics.candidates += 1;
         }
         let pool_str = if j.pool_id != 0 { "Sec" } else { "Pri" };
-        let (job_id, extranonce2) = (j.job_id(), j.extranonce2());
+        let extranonce2 = j.extranonce2();
         let max = env.asic_max_difficulty() as f64;
 
         // Submit a real network-target candidate even when the pool's
         // advertised share difficulty is greater than its network target.
         let complete = if candidate || diff >= j.pool_diff as f64 {
-            let submit_started = Instant::now();
-            let ok = env.submit_share(
-                j.pool_id,
-                job_id,
-                extranonce2,
-                j.ntime,
-                r.nonce,
-                version,
-                j.version,
-            );
-            self.metrics.submit_max_us = self.metrics.submit_max_us.max(submit_started.elapsed().as_micros() as u64);
-            if ok {
-                self.metrics.submit_ok += 1;
+            let ok = self.submit_verified(env, &j, r.nonce, version);
+            if !ok && candidate && j.is_current() {
+                self.discard_invalidated_candidates();
+                if self.pending_candidates.len() < MAX_PENDING_CANDIDATES {
+                    self.pending_candidates.push_back(PendingCandidate::new(j.clone(), r.nonce, version, Instant::now()));
+                    log!(Warn, TAG, "Verified block candidate retained for transport retry");
+                    // Owned by the retry path, not by repeated ASIC messages.
+                    true
+                } else {
+                    log!(Error, TAG, "Block candidate retry queue full; no existing candidate overwritten");
+                    false
+                }
             } else {
-                self.metrics.submit_fail += 1;
+                ok
             }
-            ok
         } else {
             self.metrics.below_pool_target += 1;
             true
@@ -490,6 +592,7 @@ impl ResultTask {
         loop {
             env.suspend_if_shutdown();
             env.park_if_paused();
+            self.retry_candidate(env, Instant::now());
             let rx_started = Instant::now();
             if let Some(r) = env.process_work() {
                 self.handle(env, r);
@@ -704,6 +807,30 @@ mod tests {
     }
 
     #[test]
+    fn transport_retry_backoff_resets_after_success_or_no_work() {
+        let _g = fresh();
+        standard(0, 42, 1024);
+        let mut env = Fake { pool: Some(0), fail_mask: true, ..Default::default() };
+        let mut task = JobTask::default();
+        assert!(!task.send_next(&mut env));
+        assert_eq!(task.consecutive_tx_failures, 1);
+        env.fail_mask = false;
+        env.fail_dispatch = true;
+        assert!(!task.send_next(&mut env));
+        assert_eq!(task.consecutive_tx_failures, 2);
+        env.fail_dispatch = false;
+        assert!(task.send_next(&mut env));
+        assert_eq!(task.consecutive_tx_failures, 0);
+        standard(0, 43, 1024);
+        env.fail_dispatch = true;
+        assert!(!task.send_next(&mut env));
+        assert_eq!(task.consecutive_tx_failures, 1);
+        env.pool = None;
+        assert!(!task.send_next(&mut env));
+        assert_eq!(task.consecutive_tx_failures, 0);
+    }
+
+    #[test]
     fn short_idle_waits_yield_but_blocking_reads_do_not_wait_again() {
         assert_eq!(idle_delay(Duration::ZERO), Some(IDLE_BACKOFF));
         assert_eq!(idle_delay(Duration::from_millis(4)), Some(Duration::from_millis(6)));
@@ -899,6 +1026,7 @@ mod tests {
         assert_eq!(env.submitted.len(), 2);
         assert_eq!(env.checked.len(), 1);
         assert_eq!(env.pushed.len(), 1);
+        assert!(rt.pending_candidates.is_empty());
     }
 
     #[test]
@@ -957,6 +1085,103 @@ mod tests {
         assert_eq!(env.checked.len(), 2);
     }
 
+    fn candidate_fixture(env: &mut Fake) -> TaskResult {
+        let root = [
+            0x3b, 0xa3, 0xed, 0xfd, 0x7a, 0x7b, 0x12, 0xb2,
+            0x7a, 0xc7, 0x2c, 0x3e, 0x67, 0x76, 0x8f, 0x61,
+            0x7f, 0xc8, 0x1b, 0xc3, 0x88, 0x8a, 0x51, 0x32,
+            0x3a, 0x9f, 0xb8, 0xaa, 0x4b, 0x1e, 0x5e, 0x4a,
+        ];
+        let job = StandardJob {
+            job_id: 44, version: 1, merkle_root: root, prev_hash: [0; 32],
+            ntime: 0x495fab29, nbits: 0x1d00ffff,
+        };
+        jobs::sv2_standard(0, &job, false, 0, u32::MAX);
+        assert!(JobTask::default().send_next(env));
+        TaskResult { job_id: 8, nonce: 0x7c2bac1d, ..Default::default() }
+    }
+
+    #[test]
+    fn rzo_candidate_retries_without_asic_replay() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), fail_submit: true, ..Default::default() };
+        let r = candidate_fixture(&mut env);
+        let mut rt = ResultTask::default();
+        rt.handle(&mut env, r);
+        assert_eq!(rt.pending_candidates.len(), 1);
+        let due = rt.pending_candidates[0].retry_at;
+        rt.retry_candidate(&mut env, due - Duration::from_millis(1));
+        assert_eq!(env.submitted.len(), 1);
+        env.fail_submit = false;
+        rt.retry_candidate(&mut env, due);
+        assert!(rt.pending_candidates.is_empty());
+        rt.handle(&mut env, r);
+        assert_eq!(env.submitted.len(), 2);
+        assert_eq!(env.submitted[0], (0, "44".to_owned(), r.nonce, 1));
+        assert_eq!(env.submitted[0], env.submitted[1]);
+        assert_eq!(env.checked.len(), 1);
+        assert_eq!(env.pushed.len(), 1);
+        assert_eq!(rt.metrics.hashes, 1);
+    }
+
+    #[test]
+    fn rzo_candidate_retry_survives_seen_ring_and_wire_id_reuse() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), fail_submit: true, ..Default::default() };
+        let r = candidate_fixture(&mut env);
+        let mut rt = ResultTask::default();
+        rt.handle(&mut env, r);
+        for nonce in 0..64 {
+            rt.handle(&mut env, TaskResult { nonce, ..r });
+        }
+        rt.handle(&mut env, r);
+        assert_eq!(env.submitted.len(), 1);
+        standard(0, 42, 0);
+        assert!(JobTask::default().send_next(&mut Fake { pool: Some(0), ..Default::default() }));
+        assert_eq!(JOB_TABLES[0].clone_job(8).unwrap().job_id(), c"42");
+        env.fail_submit = false;
+        let due = rt.pending_candidates[0].retry_at;
+        rt.retry_candidate(&mut env, due);
+        assert_eq!(env.submitted.len(), 2);
+        assert_eq!(env.submitted[0], env.submitted[1]);
+        assert!(rt.pending_candidates.is_empty());
+    }
+
+    #[test]
+    fn rzo_candidate_retry_does_not_cross_invalidated_epoch() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), fail_submit: true, ..Default::default() };
+        let r = candidate_fixture(&mut env);
+        let mut rt = ResultTask::default();
+        rt.handle(&mut env, r);
+        let due = rt.pending_candidates[0].retry_at;
+        jobs::invalidate(0);
+        env.fail_submit = false;
+        rt.retry_candidate(&mut env, due);
+        assert!(rt.pending_candidates.is_empty());
+        assert_eq!(env.submitted.len(), 1);
+    }
+
+    #[test]
+    fn rzo_candidate_retry_backoff_is_bounded_and_no_rehash() {
+        let _g = fresh();
+        let mut env = Fake { pool: Some(0), fail_submit: true, ..Default::default() };
+        let r = candidate_fixture(&mut env);
+        let mut rt = ResultTask::default();
+        rt.handle(&mut env, r);
+        for _ in 0..10 {
+            let due = rt.pending_candidates[0].retry_at;
+            rt.retry_candidate(&mut env, due);
+            assert!(rt.pending_candidates[0].retry_at > due);
+            assert!(rt.pending_candidates[0].delay <= Duration::from_secs(1));
+        }
+        assert_eq!(rt.pending_candidates[0].delay, Duration::from_secs(1));
+        assert_eq!(env.submitted.len(), 11);
+        assert_eq!(rt.metrics.hashes, 1);
+        assert_eq!(env.checked.len(), 1);
+        assert_eq!(env.pushed.len(), 1);
+    }
+
     #[test]
     fn trigger_wakes_the_wait() {
         let _g = fresh();
@@ -987,6 +1212,15 @@ mod rzo_schedule_tests {
         assert_eq!(next_deadline(previous, t, period, false, None), previous);
         assert_eq!(next_deadline(previous, previous, period, false, None), previous + period);
         assert_eq!(next_deadline(previous, t, period * 2, true, None), t + period * 2);
+    }
+
+    #[test]
+    fn transport_retry_is_fast_and_bounded_by_normal_period() {
+        let period = Duration::from_millis(500);
+        for (failures, delay) in [(1, 10), (2, 20), (3, 40), (4, 80), (5, 160), (6, 320), (7, 500), (u32::MAX, 500)] {
+            assert_eq!(dispatch_retry_delay(period, failures), Duration::from_millis(delay));
+        }
+        assert_eq!(dispatch_retry_delay(Duration::from_millis(5), 1), Duration::from_millis(5));
     }
 
     #[test]

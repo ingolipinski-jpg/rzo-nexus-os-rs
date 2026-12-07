@@ -679,7 +679,18 @@ pub fn sv2_standard(
     version_mask: u32,
     difficulty: u32,
 ) {
-    let ok = with_pool(pool, |w| {
+    let changed = with_pool(pool, |w| {
+        // A replay of the exact current non-clean standard job has no new
+        // search space. Preserve its one-shot state and any in-flight retry.
+        // A clean notification always takes precedence, even if identical.
+        if !clean && w.active == Active::Standard && w.standard.as_ref().is_some_and(|s| {
+            s.job_id == job.job_id && s.version == job.version
+                && s.merkle_root == job.merkle_root && s.prev_hash == job.prev_hash
+                && s.ntime == job.ntime && s.nbits == job.nbits
+                && s.version_mask == version_mask && s.difficulty == difficulty
+        }) {
+            return false;
+        }
         if clean {
             abandon_locked(pool);
         }
@@ -696,8 +707,9 @@ pub fn sv2_standard(
             sent_generation: None,
         });
         w.active = Active::Standard;
+        true
     });
-    if ok.is_none() {
+    if changed != Some(true) {
         return;
     }
     log!(
@@ -993,6 +1005,30 @@ mod tests {
         // a v1 message makes v1 active again, starting invalid
         v1_set_version_mask(0, 0x1fffe000);
         assert!(build(0, 0, false, |d| d).is_none());
+    }
+
+    #[test]
+    fn identical_nonclean_standard_replay_does_not_restart_search() {
+        let _s = serial();
+        let j = std_job(42);
+        sv2_standard(0, &j, false, 0x1fffe000, 1024);
+        let first = build(0, 0, false, |d| d).unwrap();
+        let before = TRIGGERS.load(Ordering::Relaxed);
+        sv2_standard(0, &j, false, 0x1fffe000, 1024);
+        assert_eq!(TRIGGERS.load(Ordering::Relaxed), before);
+        assert!(build(0, 1, false, |d| d).is_none());
+        retry_failed_dispatch(&first);
+        assert!(build(0, 2, false, |d| d).is_some());
+        // Clean, changed contents, and reconnect must still deliver work.
+        sv2_standard(0, &j, true, 0x1fffe000, 1024);
+        assert!(build(0, 3, false, |d| d).is_some());
+        let mut changed = std_job(42);
+        changed.merkle_root[0] ^= 1;
+        sv2_standard(0, &changed, false, 0x1fffe000, 1024);
+        assert!(build(0, 4, false, |d| d).is_some());
+        invalidate(0);
+        sv2_standard(0, &changed, false, 0x1fffe000, 1024);
+        assert!(build(0, 5, false, |d| d).is_some());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{
-    difficulty_mask, encode_frame, frequency_ramp, parse_response, pll_settings, vr_freq_to_reg,
+    crc16_false, difficulty_mask, encode_frame, frequency_ramp, parse_response, pll_settings, vr_freq_to_reg,
     vr_reg_to_freq, Chip, TaskResult, RESPONSE_LEN, TYPE_JOB,
 };
 use crate::log::log;
@@ -37,6 +37,18 @@ const CMD_READ_ALL: u8 = TYPE_CMD | GROUP_ALL | CMD_READ;
 /// starting nonce, nbits, ntime, merkle root and previous block hash (both
 /// big endian), version.
 pub const JOB_LEN: usize = 82;
+const JOB_FRAME_LEN: usize = JOB_LEN + 6;
+
+/// The fixed-size ASIC job frame, encoded without a heap allocation.
+/// Byte layout and CRC coverage match encode_frame exactly.
+fn encode_job_frame(job: &[u8; JOB_LEN]) -> [u8; JOB_FRAME_LEN] {
+    let mut frame = [0u8; JOB_FRAME_LEN];
+    frame[..4].copy_from_slice(&[0x55, 0xaa, TYPE_JOB | GROUP_SINGLE | CMD_WRITE, (JOB_LEN + 4) as u8]);
+    frame[4..4 + JOB_LEN].copy_from_slice(job);
+    let crc = crc16_false(&frame[2..4 + JOB_LEN]).to_be_bytes();
+    frame[4 + JOB_LEN..].copy_from_slice(&crc);
+    frame
+}
 
 /// The serial port to the chain.
 pub trait Uart {
@@ -357,7 +369,7 @@ impl Driver {
     }
 
     fn send_raw_job_checked(&self, uart: &mut impl Uart, job: &[u8; JOB_LEN]) -> bool {
-        let ok = uart.send_checked(&encode_frame(TYPE_JOB | GROUP_SINGLE | CMD_WRITE, job));
+        let ok = uart.send_checked(&encode_job_frame(job));
         if !ok {
             log!(Warn, TAG, "ASIC job TX failed");
         }
@@ -726,6 +738,18 @@ mod tests {
         d.reset();
         assert!(d.set_difficulty_mask(&mut tx, 2048));
         assert_eq!(tx.frames.len(), 5);
+    }
+
+    #[test]
+    fn fixed_job_frame_matches_original_encoder() {
+        for seed in 0u8..=255 {
+            let mut job = [0u8; JOB_LEN];
+            for (i, byte) in job.iter_mut().enumerate() {
+                *byte = seed.wrapping_add((i as u8).wrapping_mul(37));
+            }
+            let old = encode_frame(TYPE_JOB | GROUP_SINGLE | CMD_WRITE, &job);
+            assert_eq!(encode_job_frame(&job).as_slice(), old.as_slice());
+        }
     }
 
     #[test]

@@ -3,12 +3,13 @@
 
 /// Lowercase hex of `b`.
 pub fn to_hex(b: &[u8]) -> String {
-    use core::fmt::Write;
-    b.iter()
-        .fold(String::with_capacity(2 * b.len()), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 * b.len());
+    for &byte in b {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
 }
 
 /// The bytes before the first NUL, i.e. what C code sees of a string.

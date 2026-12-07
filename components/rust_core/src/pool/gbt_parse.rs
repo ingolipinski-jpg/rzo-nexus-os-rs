@@ -132,8 +132,14 @@ fn hex_bytes(s: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn hash_internal(s: &[u8]) -> Option<[u8; 32]> {
-    let mut h: [u8; 32] = hex_bytes(s)?.try_into().ok()?;
-    h.reverse();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut h = [0u8; 32];
+    // Decode the display-order hash directly into internal byte order.
+    for (out, pair) in h.iter_mut().rev().zip(s.chunks_exact(2)) {
+        *out = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
+    }
     Some(h)
 }
 
@@ -149,7 +155,7 @@ impl Parser {
             stack: Vec::new(),
             state: State::Value,
             field: Field::None,
-            buf: Vec::new(),
+            buf: Vec::with_capacity(MAX_SHORT),
             nibble: None,
             error: false,
             error_message: None,
@@ -240,14 +246,14 @@ impl Parser {
 
     /// A complete string value.
     fn string(&mut self) -> Result<(), Error> {
-        let s = core::mem::take(&mut self.buf);
+        let s = self.buf.as_slice();
         match self.field {
             Field::PrevHash => {
-                self.tpl.prev_hash = hash_internal(&s).ok_or(Error::Field("previousblockhash"))?;
+                self.tpl.prev_hash = hash_internal(s).ok_or(Error::Field("previousblockhash"))?;
                 self.have |= HAVE_PREV;
             }
             Field::Bits => {
-                let b = core::str::from_utf8(&s)
+                let b = core::str::from_utf8(s)
                     .ok()
                     .and_then(|b| u32::from_str_radix(b, 16).ok());
                 self.tpl.bits = b.ok_or(Error::Field("bits"))?;
@@ -255,10 +261,10 @@ impl Parser {
             }
             Field::Commitment => {
                 self.tpl.witness_commitment =
-                    Some(hex_bytes(&s).ok_or(Error::Field("default_witness_commitment"))?);
+                    Some(hex_bytes(s).ok_or(Error::Field("default_witness_commitment"))?);
             }
             Field::Txid => {
-                self.tx.txid = hash_internal(&s).ok_or(Error::Field("txid"))?;
+                self.tx.txid = hash_internal(s).ok_or(Error::Field("txid"))?;
                 self.tx_have |= 1;
             }
             Field::Data => {
@@ -268,24 +274,25 @@ impl Parser {
                 self.tx_have |= 2;
             }
             Field::ErrorMessage => {
-                self.error_message = Some(String::from_utf8_lossy(&s).into_owned());
+                self.error_message = Some(String::from_utf8_lossy(s).into_owned());
             }
             // `error` as a string
             Field::ErrorSlot => {
                 self.error = true;
-                self.error_message = Some(String::from_utf8_lossy(&s).into_owned());
+                self.error_message = Some(String::from_utf8_lossy(s).into_owned());
             }
             _ => {}
         }
+        self.buf.clear();
         self.state = State::After;
         Ok(())
     }
 
     /// A complete number or literal.
     fn scalar(&mut self) -> Result<(), Error> {
-        let s = core::mem::take(&mut self.buf);
+        let s = self.buf.as_slice();
         let n = || {
-            core::str::from_utf8(&s)
+            core::str::from_utf8(s)
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
         };
@@ -310,6 +317,7 @@ impl Parser {
             Field::ErrorSlot if s != b"null" => self.error = true,
             _ => {}
         }
+        self.buf.clear();
         self.state = State::After;
         Ok(())
     }
@@ -392,8 +400,8 @@ impl Parser {
                 match c {
                     b'\\' => self.state = State::KeyStr { escape: true },
                     b'"' => {
-                        let key = core::mem::take(&mut self.buf);
-                        self.field = self.member(&key);
+                        self.field = self.member(&self.buf);
+                        self.buf.clear();
                         self.state = State::Colon;
                     }
                     _ => self.push_short(c)?,
@@ -533,6 +541,41 @@ mod tests {
         assert_eq!(want.transactions.len(), 2);
         assert_eq!(want.transactions[0].data, [2, 0, 0, 0, 1, 0xaa]);
         assert_eq!(want.coinbase_value, 5_000_002_302);
+    }
+
+    #[test]
+    fn rzo_parser_reuses_short_buffer_across_chunks() {
+        let want = parse_in(ANSWER.as_bytes(), ANSWER.len()).unwrap();
+        for chunk in [1, 3, 64, 4096] {
+            let mut parser = Parser::new();
+            let ptr = parser.buf.as_ptr();
+            let capacity = parser.buf.capacity();
+            assert!(capacity >= MAX_SHORT);
+            for bytes in ANSWER.as_bytes().chunks(chunk) {
+                parser.feed(bytes).unwrap();
+                assert_eq!(parser.buf.as_ptr(), ptr);
+                assert_eq!(parser.buf.capacity(), capacity);
+            }
+            assert_eq!(parser.finish(), Ok(want.clone()));
+        }
+    }
+
+    #[test]
+    fn rzo_fixed_hash_decoder_matches_reference() {
+        let input = b"000102030405060708090a0B0c0D0e0F101112131415161718191a1B1c1D1e1F";
+        let mut expected = [0u8; 32];
+        for (i, b) in expected.iter_mut().rev().enumerate() {
+            *b = i as u8;
+        }
+        assert_eq!(hash_internal(input), Some(expected));
+        assert_eq!(hash_internal(&input[..63]), None);
+        assert_eq!(hash_internal(&input[..62]), None);
+        let mut invalid = *input;
+        invalid[63] = b'g';
+        assert_eq!(hash_internal(&invalid), None);
+        let mut too_long = input.to_vec();
+        too_long.extend_from_slice(b"00");
+        assert_eq!(hash_internal(&too_long), None);
     }
 
     #[test]
